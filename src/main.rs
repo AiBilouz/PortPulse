@@ -1,8 +1,11 @@
 #![windows_subsystem = "windows"]
 
+mod activity;
 mod app;
+mod filter;
 mod format;
 mod gfx;
+mod rdns;
 mod ring;
 mod telemetry;
 mod theme;
@@ -45,6 +48,11 @@ fn parse_launch_args() -> LaunchConfig {
             "--redact" => {
                 cfg.redact = true;
             }
+            "--export" | "-o" => {
+                if let Some(val) = args.next() {
+                    cfg.export_path = Some(val);
+                }
+            }
             _ => {}
         }
     }
@@ -52,6 +60,22 @@ fn parse_launch_args() -> LaunchConfig {
 }
 
 fn main() {
+    let cfg = parse_launch_args();
+
+    // Headless CLI telemetry snapshot mode (`PortPulse.exe --export out.json [--redact]`)
+    if let Some(ref out_path) = cfg.export_path {
+        let mut collector = telemetry::TelemetryCollector::new();
+        std::thread::sleep(std::time::Duration::from_millis(140));
+        let mut snap = collector.collect();
+        if cfg.redact {
+            snap.redact_pii();
+        }
+        if snap.export_report(out_path).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     enable_per_monitor_dpi();
 
     let _gdip = match GdiPlusGuard::init() {
@@ -59,10 +83,9 @@ fn main() {
         None => return,
     };
 
-    let cfg = parse_launch_args();
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let class_name = to_wide("PortPulseMainWindowClass");
-    let title = to_wide("PortPulse — Network Port & System Telemetry");
+    let title = to_wide("PortPulse");
 
     let app_icon = unsafe { LoadIconW(hinstance, 1 as *const u16) };
     let wc = WNDCLASSEXW {
@@ -111,9 +134,6 @@ fn main() {
     };
 
     if hwnd.is_null() {
-        unsafe {
-            let _ = Box::from_raw(cfg_ptr as *mut LaunchConfig);
-        }
         return;
     }
 
@@ -133,23 +153,21 @@ fn main() {
 mod tests {
     use super::*;
     use format::{
-        format_bytes, format_ipv4, format_link_speed, format_mac, format_rate, mib_port_to_u16,
+        format_bytes, format_link_speed, format_mac, format_rate, mib_port_to_u16,
         well_known_service,
     };
     use ring::RingHistory;
     use telemetry::TelemetryCollector;
+    use win32::{KillError, KillTarget};
 
     #[test]
     fn test_ring_history_wraparound() {
         let mut r: RingHistory<4> = RingHistory::new();
-        assert!(r.is_empty());
         for v in [10.0, 20.0, 30.0, 40.0, 50.0, 60.0] {
             r.push(v);
         }
         assert_eq!(r.len(), 4);
-        assert_eq!(r.latest(), 60.0);
         assert_eq!(r.max_val(), 60.0);
-        assert_eq!(r.avg_val(), 45.0);
         let mut out = Vec::new();
         r.copy_chronological(&mut out);
         assert_eq!(out, vec![30.0, 40.0, 50.0, 60.0]);
@@ -159,12 +177,12 @@ mod tests {
     fn test_network_formatters_and_ports() {
         assert_eq!(mib_port_to_u16(0x5000), 80); // 80 in network byte order (0x0050 -> LE u16 0x5000)
         assert_eq!(mib_port_to_u16(0xBB01), 443); // 0x01BB
-        assert_eq!(format_ipv4(u32::from_ne_bytes([127, 0, 0, 1])), "127.0.0.1");
         assert_eq!(format_mac(&[0x00, 0x1A, 0x2B, 0x3C, 0x4D, 0x5E]), "00:1A:2B:3C:4D:5E");
         assert_eq!(format_rate(0.0), "0 B/s");
         assert_eq!(format_rate(2048.0), "2.0 KB/s");
         assert_eq!(format_rate(5.0 * 1024.0 * 1024.0), "5.00 MB/s");
         assert_eq!(format_link_speed(1_000_000_000), "1 Gbps");
+        assert_eq!(format_link_speed(10_000_000_000), "10 Gbps");
         assert_eq!(format_bytes(1024 * 1024 * 256), "256 MB");
         assert_eq!(well_known_service(443), Some("HTTPS"));
         assert_eq!(well_known_service(3389), Some("RDP"));
@@ -177,9 +195,39 @@ mod tests {
         assert_eq!(std::mem::size_of::<win32::MIB_TCP6ROW_OWNER_PID>(), 56);
         assert_eq!(std::mem::size_of::<win32::MIB_UDPROW_OWNER_PID>(), 12);
         assert_eq!(std::mem::size_of::<win32::MIB_UDP6ROW_OWNER_PID>(), 28);
-        assert_eq!(std::mem::size_of::<win32::MIB_IFROW>(), 860);
+        assert_eq!(std::mem::size_of::<win32::MIB_IF_ROW2>(), 1352);
+        assert_eq!(std::mem::offset_of!(win32::MIB_IF_ROW2, Description), 542);
+        assert_eq!(std::mem::offset_of!(win32::MIB_IF_ROW2, OperStatus), 1156);
+        assert_eq!(std::mem::offset_of!(win32::MIB_IF_ROW2, OutOctets), 1280);
+        assert_eq!(std::mem::offset_of!(win32::MIB_IF_TABLE2, Table), 8);
         assert_eq!(std::mem::size_of::<win32::MEMORYSTATUSEX>(), 64);
         assert_eq!(std::mem::size_of::<win32::PROCESS_MEMORY_COUNTERS>(), 72);
+    }
+
+    #[test]
+    fn test_kill_target_checks_identity() {
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let start = TelemetryCollector::new()
+            .collect()
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .map(|p| p.start_time)
+            .unwrap();
+        assert_ne!(start, 0);
+
+        // Same PID, different start time: somebody else's process now
+        assert_eq!(KillTarget::open(pid, start + 1).err(), Some(KillError::Gone));
+        assert_eq!(KillTarget::open(4, 0).err(), Some(KillError::Critical));
+        assert!(child.try_wait().unwrap().is_none());
+
+        assert!(KillTarget::open(pid, start).ok().unwrap().terminate());
+        child.wait().unwrap();
     }
 
     #[test]
@@ -193,5 +241,31 @@ mod tests {
         assert!(!snap.processes.is_empty(), "should enumerate live Windows processes");
         assert!(!snap.sockets.is_empty(), "should enumerate live TCP/UDP sockets");
         assert!(!snap.interfaces.is_empty(), "should enumerate live network adapters");
+    }
+
+    #[test]
+    fn test_headless_json_and_csv_export() {
+        let mut collector = TelemetryCollector::new();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mut snap = collector.collect();
+        snap.redact_pii();
+
+        let tmp = std::env::temp_dir();
+        let json_path = tmp.join(format!("portpulse_test_{}.json", std::process::id()));
+        let csv_path = tmp.join(format!("portpulse_test_{}.csv", std::process::id()));
+
+        snap.export_report(json_path.to_str().unwrap()).unwrap();
+        snap.export_report(csv_path.to_str().unwrap()).unwrap();
+
+        let json_body = std::fs::read_to_string(&json_path).unwrap();
+        assert!(json_body.contains("\"sockets\": ["));
+        assert!(json_body.contains("\"interfaces\": ["));
+        assert!(json_body.contains("\"activity\": ["));
+
+        let csv_body = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv_body.starts_with("\u{FEFF}Protocol,LocalAddress,LocalPort"));
+
+        let _ = std::fs::remove_file(&json_path);
+        let _ = std::fs::remove_file(&csv_path);
     }
 }

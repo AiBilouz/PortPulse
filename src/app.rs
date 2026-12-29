@@ -3,25 +3,31 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::activity::{ActivityEvent, ActivityFilter, ActivityLog};
+use crate::filter::Filter;
 use crate::format::{
     format_bytes, format_count, format_link_speed, format_rate, is_http_launchable_port,
 };
 use crate::gfx::{Canvas, FontCache, Surface};
+use crate::rdns::{RdnsCache, RdnsResult};
 use crate::telemetry::{
-    SocketEntry, SocketState, TelemetryHandle, TelemetrySnapshot, HISTORY_LEN,
+    ProcessEntry, SocketEntry, SocketKey, SocketState, TelemetryHandle, TelemetrySnapshot,
+    HISTORY_LEN,
 };
 use crate::theme::{self, dp, with_alpha};
 use crate::win32::{
     apply_dark_window_chrome, confirm_dialog, copy_to_clipboard, get_window_dpi, hiword,
     hiword_wparam, is_key_down, loword, open_url, paste_from_clipboard, reveal_in_explorer,
-    save_file_dialog, terminate_process_by_pid, to_wide, AppendMenuW, BeginPaint, ClientToScreen,
+    save_file_dialog, to_wide, AppendMenuW, BeginPaint, ClientToScreen,
     CreatePopupMenu, DefWindowProcW, DestroyMenu, DestroyWindow, EndPaint, GetClientRect,
-    GetWindowLongPtrW, InvalidateRect, KillTimer, LoadCursorW, PostQuitMessage, SetCursor,
+    GetWindowLongPtrW, InvalidateRect, KillError, KillTarget, KillTimer, LoadCursorW,
+    PostQuitMessage, ReleaseCapture, SetCapture, SetCursor,
     SetTimer, SetWindowLongPtrW, SetWindowPos, TrackMouseEvent, TrackPopupMenu, GWLP_USERDATA,
     HTCLIENT, HWND, IDC_ARROW, IDC_HAND, IDC_IBEAM, LPARAM, LRESULT, MF_GRAYED, MF_SEPARATOR,
     MF_STRING, MINMAXINFO, PAINTSTRUCT, POINT, RECT, RectF, TME_LEAVE, TPM_NONOTIFY,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TRACKMOUSEEVENT, UINT, VK_BACK, VK_CONTROL, VK_DOWN, VK_END,
-    VK_ESCAPE, VK_F5, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_UP, WM_APP_TELEMETRY,
+    VK_ESCAPE, VK_F5, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SPACE, VK_UP, WM_APP_RDNS,
+    WM_APP_TELEMETRY,
     WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSELEAVE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_TIMER, WPARAM,
@@ -30,7 +36,7 @@ use crate::win32::{
 const TIMER_UI: usize = 1;
 
 const CMD_OPEN_URL: i32 = 2001;
-const CMD_COPY_ENDPOINT: i32 = 2002;
+const CMD_COPY: i32 = 2002;
 const CMD_REVEAL_EXE: i32 = 2003;
 const CMD_FILTER_PID: i32 = 2004;
 const CMD_KILL_PROC: i32 = 2005;
@@ -41,6 +47,7 @@ pub enum ViewTab {
     Sockets,
     Processes,
     Interfaces,
+    Activity,
 }
 
 impl ViewTab {
@@ -50,6 +57,7 @@ impl ViewTab {
             "sockets" | "ports" | "net" => Some(Self::Sockets),
             "processes" | "procs" | "cpu" => Some(Self::Processes),
             "interfaces" | "nics" | "adapters" => Some(Self::Interfaces),
+            "activity" | "events" | "feed" | "log" => Some(Self::Activity),
             _ => None,
         }
     }
@@ -60,6 +68,7 @@ impl ViewTab {
             ViewTab::Sockets => "Ports & Sockets",
             ViewTab::Processes => "Processes",
             ViewTab::Interfaces => "Interfaces",
+            ViewTab::Activity => "Activity",
         }
     }
 }
@@ -115,6 +124,7 @@ pub struct LaunchConfig {
     pub initial_tab: ViewTab,
     pub initial_search: Option<String>,
     pub screenshot_path: Option<String>,
+    pub export_path: Option<String>,
     pub redact: bool,
 }
 
@@ -124,6 +134,7 @@ impl Default for LaunchConfig {
             initial_tab: ViewTab::Overview,
             initial_search: None,
             screenshot_path: None,
+            export_path: None,
             redact: false,
         }
     }
@@ -138,17 +149,33 @@ enum HitAction {
     SearchClear,
     Tab(ViewTab),
     SockFilter(SocketFilter),
+    ActivityFilter(ActivityFilter),
+    ActivityClear,
+    ActivityRow(u64),
     SortHeader(SortCol),
-    SocketRow(usize),
+    SocketRow(SocketKey),
     ProcessRow(u32),
-    OverviewPortClick(u16, u32),
+    OverviewPortClick(u16),
     OverviewProcClick(u32),
     LaunchPort(u16),
     ActionCopy(String),
     ActionReveal(String),
-    ActionKill(u32, String),
+    ActionKill(u32),
     ActionFilterPid(u32),
     ScrollbarTrack,
+}
+
+/// Work that opens a modal window (dialog, menu, shell prompt).
+///
+/// Modal windows run their own message loop, which calls back into `wnd_proc`. They are therefore
+/// started by `run_deferred` after the current message is done and `AppState` is no longer borrowed.
+enum Deferred {
+    Export,
+    OpenUrl(String),
+    Reveal(String),
+    Kill(u32),
+    SocketMenu { socket: SocketEntry, x: i32, y: i32 },
+    ProcessMenu { process: ProcessEntry, x: i32, y: i32 },
 }
 
 #[derive(Clone)]
@@ -188,6 +215,10 @@ pub struct AppState {
 
     active_tab: ViewTab,
     sock_filter: SocketFilter,
+    activity_filter: ActivityFilter,
+    activity: ActivityLog,
+    selected_activity: Option<u64>,
+    rdns: RdnsCache,
     search_query: String,
     search_focused: bool,
     paused: bool,
@@ -195,7 +226,7 @@ pub struct AppState {
 
     sort_col: SortCol,
     sort_desc: bool,
-    selected_socket: Option<usize>,
+    selected_socket: Option<SocketKey>,
     selected_pid: Option<u32>,
 
     scroll_y: f32,
@@ -203,8 +234,10 @@ pub struct AppState {
     dragging_scroll: bool,
     drag_scroll_offset: f32,
 
-    hovered_zone: Option<usize>,
+    mouse: Option<(f32, f32)>,
+    hovered_zone: Option<HitZone>,
     hit_zones: Vec<HitZone>,
+    deferred: Option<Deferred>,
     chart_scratch: Vec<f32>,
     chart_scratch_2: Vec<f32>,
 
@@ -238,6 +271,10 @@ impl AppState {
             snapshot: None,
             active_tab: tab,
             sock_filter: SocketFilter::All,
+            activity_filter: ActivityFilter::All,
+            activity: ActivityLog::new(),
+            selected_activity: None,
+            rdns: RdnsCache::new(),
             search_query: search,
             search_focused: false,
             paused: false,
@@ -250,8 +287,10 @@ impl AppState {
             scroll_info: ScrollInfo::default(),
             dragging_scroll: false,
             drag_scroll_offset: 0.0,
+            mouse: None,
             hovered_zone: None,
             hit_zones: Vec::with_capacity(192),
+            deferred: None,
             chart_scratch: Vec::with_capacity(HISTORY_LEN),
             chart_scratch_2: Vec::with_capacity(HISTORY_LEN),
             anim_started: Instant::now(),
@@ -272,13 +311,15 @@ impl AppState {
     fn on_telemetry_tick(&mut self) {
         if let Some(handle) = &self.telemetry {
             if let Some(snap) = handle.get_latest() {
-                if self.config.redact {
+                let effective = if self.config.redact {
                     let mut clean = (*snap).clone();
                     clean.redact_pii();
-                    self.snapshot = Some(Arc::new(clean));
+                    Arc::new(clean)
                 } else {
-                    self.snapshot = Some(snap);
-                }
+                    snap
+                };
+                self.activity.ingest(&effective);
+                self.snapshot = Some(effective);
                 self.invalidate();
             }
         }
@@ -347,55 +388,36 @@ impl AppState {
         }
     }
 
-    fn action_export(&mut self) {
-        let Some(snap) = &self.snapshot else {
-            return;
-        };
-        if let Some(path) = save_file_dialog(self.hwnd, "portpulse_snapshot.csv") {
-            match snap.export_report(&path) {
-                Ok(()) => self.set_toast(format!("Exported snapshot to {}", path), theme::ACCENT_EMERALD),
-                Err(e) => self.set_toast(format!("Export failed: {}", e), theme::ACCENT_ROSE),
-            }
-            self.invalidate();
-        }
-    }
-
-    fn action_kill_pid(&mut self, pid: u32, name: &str) {
-        if pid == 0 || pid == 4 {
-            self.set_toast("Cannot terminate core Windows System process".to_string(), theme::ACCENT_AMBER);
-            self.invalidate();
-            return;
-        }
-        let msg = format!(
-            "Terminate process '{}' (PID {})?\n\nUnsaved work in this process will be lost.",
-            name, pid
-        );
-        if !confirm_dialog(self.hwnd, "End Process", &msg) {
-            return;
-        }
-        if terminate_process_by_pid(pid) {
-            self.set_toast(
-                format!("Terminated '{}' (PID {})", name, pid),
-                theme::ACCENT_EMERALD,
-            );
-            if let Some(h) = &self.telemetry {
-                h.force_refresh.store(true, Ordering::Release);
-            }
-        } else {
-            self.set_toast(
-                format!("Access denied terminating '{}' (PID {}) — try Run as Administrator", name, pid),
-                theme::ACCENT_ROSE,
-            );
-        }
+    /// Shows `text` as the search and opens the socket list with it.
+    fn show_sockets_for(&mut self, text: String) {
+        self.search_query = text;
+        self.sock_filter = SocketFilter::All;
+        self.scroll_y = 0.0;
+        self.switch_tab(ViewTab::Sockets);
         self.invalidate();
     }
 
-    fn action_launch_port(&mut self, port: u16) {
+    fn open_port(&mut self, port: u16) {
         let scheme = if port == 443 || port == 8443 { "https" } else { "http" };
         let url = format!("{}://localhost:{}", scheme, port);
-        open_url(self.hwnd, &url);
-        self.set_toast(format!("Opened {}", url), theme::ACCENT_CYAN);
+        self.set_toast(format!("Opening {}", url), theme::ACCENT_CYAN);
+        self.deferred = Some(Deferred::OpenUrl(url));
         self.invalidate();
+    }
+
+    fn copy(&mut self, text: &str) {
+        if copy_to_clipboard(self.hwnd, text) {
+            self.set_toast("Copied to clipboard".to_string(), theme::ACCENT_CYAN);
+        } else {
+            self.set_toast("The clipboard is in use by another program".to_string(), theme::ACCENT_AMBER);
+        }
+        self.invalidate();
+    }
+
+    fn request_sample(&self) {
+        if let Some(h) = &self.telemetry {
+            h.force_refresh.store(true, Ordering::Release);
+        }
     }
 
     // ---------- Rendering ----------
@@ -463,7 +485,7 @@ impl AppState {
 
             if self.snapshot.is_none() {
                 canvas.draw_text(
-                    "Initializing live Win32 network & process telemetry...",
+                    "Taking the first sample...",
                     m.body,
                     self.fonts.heading,
                     self.fonts.fmt_center_mid,
@@ -475,6 +497,7 @@ impl AppState {
                     ViewTab::Sockets => self.draw_sockets_tab(&canvas, &m),
                     ViewTab::Processes => self.draw_processes_tab(&canvas, &m),
                     ViewTab::Interfaces => self.draw_interfaces_tab(&canvas, &m),
+                    ViewTab::Activity => self.draw_activity_tab(&canvas, &m),
                 }
             }
 
@@ -484,6 +507,11 @@ impl AppState {
         self.frame_surface.blit_to(screen_hdc, 0, 0);
         unsafe {
             EndPaint(self.hwnd, &mut ps);
+        }
+
+        // Rows move under a still cursor when new data arrives or the list scrolls
+        if self.update_hovered_zone() {
+            self.invalidate();
         }
 
         // Capture screenshot after 5+ warmup ticks so sparkline charts show real history
@@ -504,10 +532,18 @@ impl AppState {
     }
 
     fn is_hovered(&self, action: &HitAction) -> bool {
-        self.hovered_zone
-            .and_then(|i| self.hit_zones.get(i))
-            .map(|z| &z.action == action)
-            .unwrap_or(false)
+        self.hovered_zone.as_ref().is_some_and(|z| &z.action == action)
+    }
+
+    /// Looks up the zone under the cursor and reports whether it changed.
+    fn update_hovered_zone(&mut self) -> bool {
+        let zone = self
+            .mouse
+            .and_then(|(x, y)| self.hit_test(x, y))
+            .map(|i| self.hit_zones[i].clone());
+        let changed = zone.as_ref().map(|z| &z.action) != self.hovered_zone.as_ref().map(|z| &z.action);
+        self.hovered_zone = zone;
+        changed
     }
 
     fn push_zone(&mut self, rect: RectF, action: HitAction, pointer: bool, ibeam: bool) {
@@ -734,12 +770,13 @@ impl AppState {
             1.0,
         );
 
-        // Right-aligned 4 Segmented Tabs
+        // Right-aligned 5 Segmented Tabs
         let tabs = [
-            (ViewTab::Overview, dp(88.0, s)),
-            (ViewTab::Sockets, dp(126.0, s)),
-            (ViewTab::Processes, dp(94.0, s)),
-            (ViewTab::Interfaces, dp(94.0, s)),
+            (ViewTab::Overview, dp(84.0, s)),
+            (ViewTab::Sockets, dp(120.0, s)),
+            (ViewTab::Processes, dp(88.0, s)),
+            (ViewTab::Interfaces, dp(88.0, s)),
+            (ViewTab::Activity, dp(80.0, s)),
         ];
         let tab_h = dp(28.0, s);
         let tab_y = m.nav_bar.y + (m.nav_bar.height - tab_h) * 0.5;
@@ -853,7 +890,7 @@ impl AppState {
             (
                 "Active sockets",
                 snap.sockets.len().to_string(),
-                format!("{} listening  •  {} external peers", snap.count_listening, snap.count_external),
+                format!("{} listening  •  {} to other hosts", snap.count_listening, snap.count_external),
                 theme::TEXT_PRIMARY,
             ),
         ];
@@ -886,84 +923,6 @@ impl AppState {
 
         self.draw_overview_listening_card(c, RectF::new(pad, bot_y, left_w, bot_h), &snap);
         self.draw_overview_processes_card(c, RectF::new(pad + left_w + gap, bot_y, right_w, bot_h), &snap);
-    }
-
-    #[allow(dead_code, clippy::too_many_arguments)]
-    fn draw_gauge_spark_card(
-        &mut self,
-        c: &Canvas,
-        rect: RectF,
-        title: &str,
-        pct: f32,
-        big_val: &str,
-        subtitle: &str,
-        history: &crate::ring::RingHistory<HISTORY_LEN>,
-        y_max: f32,
-        accent: u32,
-    ) {
-        let s = self.scale;
-        let pad = dp(14.0, s);
-        c.fill_round_rect(rect, dp(10.0, s), theme::BG_SURFACE);
-        c.stroke_round_rect(rect, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
-
-        c.draw_text(
-            title,
-            RectF::new(rect.x + pad, rect.y + dp(10.0, s), rect.width - pad * 2.0, dp(14.0, s)),
-            self.fonts.tiny,
-            self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
-        );
-
-        let gauge_r = dp(33.0, s).min(rect.height * 0.21);
-        let gcx = rect.x + pad + gauge_r + dp(4.0, s);
-        let gcy = rect.y + dp(30.0, s) + gauge_r + dp(4.0, s);
-        c.draw_ring_gauge(gcx, gcy, gauge_r, dp(6.0, s), pct, 0xFF1D2838, accent);
-        c.draw_text(
-            big_val,
-            RectF::new(gcx - gauge_r, gcy - dp(11.0, s), gauge_r * 2.0, dp(22.0, s)),
-            self.fonts.gauge,
-            self.fonts.fmt_center_mid,
-            theme::TEXT_PRIMARY,
-        );
-
-        let info_x = gcx + gauge_r + dp(14.0, s);
-        let info_w = (rect.right() - pad - info_x).max(40.0);
-        c.draw_text(
-            &format!("Peak {:.1}%", history.max_val()),
-            RectF::new(info_x, gcy - dp(18.0, s), info_w, dp(18.0, s)),
-            self.fonts.body_bold,
-            self.fonts.fmt_left_mid,
-            accent,
-        );
-        c.draw_text(
-            subtitle,
-            RectF::new(info_x, gcy + dp(2.0, s), info_w, dp(16.0, s)),
-            self.fonts.small,
-            self.fonts.fmt_left_mid,
-            theme::TEXT_SECONDARY,
-        );
-
-        // Sparkline chart along bottom half of card
-        let chart_y = gcy + gauge_r + dp(14.0, s);
-        let chart_r = RectF::new(
-            rect.x + pad,
-            chart_y,
-            (rect.width - pad * 2.0).max(20.0),
-            (rect.bottom() - dp(12.0, s) - chart_y).max(dp(34.0, s)),
-        );
-        c.fill_round_rect(chart_r, dp(6.0, s), theme::BG_BASE);
-        let mid_y = chart_r.y + chart_r.height * 0.5;
-        c.draw_dotted_line(chart_r.x + 4.0, mid_y, chart_r.right() - 4.0, mid_y, 0xFF1E2A3A, 1.0);
-
-        history.copy_chronological(&mut self.chart_scratch);
-        c.draw_area_series(
-            chart_r.inset(dp(4.0, s), dp(5.0, s)),
-            &self.chart_scratch,
-            HISTORY_LEN,
-            y_max,
-            accent,
-            dp(2.0, s),
-        );
     }
 
     fn draw_network_chart_card(&mut self, c: &Canvas, rect: RectF, snap: &TelemetrySnapshot) {
@@ -1156,7 +1115,7 @@ impl AppState {
                 break;
             }
             let rr = RectF::new(rect.x + dp(6.0, s), y, rect.width - dp(12.0, s), row_h);
-            let act = HitAction::OverviewPortClick(sock.local_port, sock.pid);
+            let act = HitAction::OverviewPortClick(sock.local_port);
             let hov = self.is_hovered(&act);
             if hov {
                 c.fill_round_rect(rr, dp(5.0, s), theme::BG_ELEVATED);
@@ -1243,7 +1202,7 @@ impl AppState {
         );
         c.draw_line(rect.x, rect.y + hdr_h, rect.right(), rect.y + hdr_h, theme::BORDER_SUBTLE, 1.0);
 
-        let mut top_procs = snap.processes.clone();
+        let mut top_procs: Vec<&ProcessEntry> = snap.processes.iter().collect();
         top_procs.sort_unstable_by(|a, b| {
             b.memory_bytes
                 .cmp(&a.memory_bytes)
@@ -1335,7 +1294,7 @@ impl AppState {
     // ---------- TAB 2: PORTS & SOCKETS ----------
 
     fn filtered_sockets(&self, snap: &TelemetrySnapshot) -> Vec<usize> {
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let filter = Filter::parse(&self.search_query);
         let mut indices: Vec<usize> = snap
             .sockets
             .iter()
@@ -1352,27 +1311,7 @@ impl AppState {
                 if !pass_filter {
                     return false;
                 }
-                if !q.is_empty() {
-                    let port_s = s.local_port.to_string();
-                    let rport_s = s.remote_port.to_string();
-                    let pid_s = s.pid.to_string();
-                    let svc_hit = s
-                        .service
-                        .map(|sv| sv.to_ascii_lowercase().contains(&q))
-                        .unwrap_or(false);
-                    let hit = port_s.contains(&q)
-                        || rport_s.contains(&q)
-                        || pid_s == q
-                        || s.process_name.to_ascii_lowercase().contains(&q)
-                        || s.local_addr.to_ascii_lowercase().contains(&q)
-                        || s.remote_addr.to_ascii_lowercase().contains(&q)
-                        || s.state.label().to_ascii_lowercase().contains(&q)
-                        || svc_hit;
-                    if !hit {
-                        return false;
-                    }
-                }
-                true
+                filter.matches_socket(s)
             })
             .map(|(i, _)| i)
             .collect();
@@ -1512,8 +1451,9 @@ impl AppState {
         for (i, &si) in rows.iter().enumerate().skip(first_row).take(visible) {
             let y = list_r.y + i as f32 * row_h - self.scroll_y;
             let rr = RectF::new(list_r.x, y, list_r.width, row_h);
-            let act = HitAction::SocketRow(si);
-            let selected = self.selected_socket == Some(si);
+            let key = snap.sockets[si].key();
+            let selected = self.selected_socket.as_ref() == Some(&key);
+            let act = HitAction::SocketRow(key);
             let hov = self.is_hovered(&act);
 
             let bg = if selected {
@@ -1630,12 +1570,11 @@ impl AppState {
         self.draw_scrollbar(c);
 
         // Right-hand Socket Inspector Card
-        let sel_sock = self
-            .selected_socket
-            .and_then(|i| snap.sockets.get(i))
-            .or_else(|| rows.first().and_then(|&i| snap.sockets.get(i)))
-            .cloned();
-        self.draw_socket_inspector(c, side_panel, sel_sock.as_ref(), &snap);
+        let shown = match &self.selected_socket {
+            Some(key) => snap.sockets.iter().find(|s| s.key() == *key),
+            None => rows.first().map(|&i| &snap.sockets[i]),
+        };
+        self.draw_socket_inspector(c, side_panel, shown, &snap);
     }
 
     fn draw_socket_inspector(
@@ -1660,7 +1599,11 @@ impl AppState {
 
         let Some(sock) = sock_opt else {
             c.draw_text(
-                "Select a socket to inspect",
+                if self.selected_socket.is_some() {
+                    "This socket has closed"
+                } else {
+                    "Select a socket to inspect"
+                },
                 panel,
                 self.fonts.small,
                 self.fonts.fmt_center_mid,
@@ -1688,6 +1631,16 @@ impl AppState {
         y += dp(36.0, s);
 
         let proc_info = snap.processes.iter().find(|p| p.pid == sock.pid);
+        let rdns_label = if sock.is_external {
+            match self.rdns.query(&sock.remote_addr, self.hwnd, self.config.redact) {
+                RdnsResult::Resolved(host) => host,
+                RdnsResult::Pending => String::from("Resolving PTR..."),
+                RdnsResult::NoPtr => String::from("No PTR record"),
+                RdnsResult::Skipped => String::from("Local / Private"),
+            }
+        } else {
+            String::from("Local / Listening")
+        };
 
         let kv_rows = [
             ("Process", format!("{}  (PID {})", sock.process_name, sock.pid)),
@@ -1701,6 +1654,7 @@ impl AppState {
                     String::from("Any / Listening")
                 },
             ),
+            ("Reverse DNS", rdns_label),
             (
                 "Memory",
                 proc_info
@@ -1717,32 +1671,36 @@ impl AppState {
             ),
         ];
 
-        let card_h = dp(38.0, s);
+        let card_h = dp(35.0, s);
         for (k, v) in kv_rows {
-            if y + card_h > panel.bottom() - dp(108.0, s) {
+            if y + card_h > panel.bottom() - dp(104.0, s) {
                 break;
             }
             let r = RectF::new(panel.x + pad, y, w, card_h);
             c.fill_round_rect(r, dp(6.0, s), theme::BG_BASE);
             c.draw_text(
                 k,
-                RectF::new(r.x + dp(9.0, s), r.y + dp(3.0, s), r.width - dp(16.0, s), dp(13.0, s)),
+                RectF::new(r.x + dp(9.0, s), r.y + dp(2.0, s), r.width - dp(16.0, s), dp(13.0, s)),
                 self.fonts.tiny,
                 self.fonts.fmt_left_mid,
                 theme::TEXT_MUTED,
             );
             c.draw_text(
                 &v,
-                RectF::new(r.x + dp(9.0, s), r.y + dp(18.0, s), r.width - dp(16.0, s), dp(17.0, s)),
+                RectF::new(r.x + dp(9.0, s), r.y + dp(16.0, s), r.width - dp(16.0, s), dp(16.0, s)),
                 self.fonts.small_bold,
                 if k == "Executable" {
                     self.fonts.fmt_path_mid
                 } else {
                     self.fonts.fmt_left_mid
                 },
-                theme::TEXT_PRIMARY,
+                if k == "Reverse DNS" && sock.is_external {
+                    theme::ACCENT_CYAN
+                } else {
+                    theme::TEXT_PRIMARY
+                },
             );
-            y += card_h + dp(6.0, s);
+            y += card_h + dp(5.0, s);
         }
 
         // Action Buttons anchored cleanly at bottom of Inspector
@@ -1800,7 +1758,7 @@ impl AppState {
             c,
             RectF::new(panel.x + pad + half_w + gap, row2_y, half_w, btn_h),
             "End Process",
-            &HitAction::ActionKill(sock.pid, sock.process_name.clone()),
+            &HitAction::ActionKill(sock.pid),
             Some(theme::ACCENT_ROSE),
         );
     }
@@ -1817,19 +1775,12 @@ impl AppState {
         c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
 
-        let q = self.search_query.trim().to_ascii_lowercase();
+        let filter = Filter::parse(&self.search_query);
         let mut rows: Vec<usize> = snap
             .processes
             .iter()
             .enumerate()
-            .filter(|(_, p)| {
-                if q.is_empty() {
-                    return true;
-                }
-                p.name.to_ascii_lowercase().contains(&q)
-                    || p.pid.to_string().contains(&q)
-                    || p.exe_path.to_ascii_lowercase().contains(&q)
-            })
+            .filter(|(_, p)| filter.matches_process(p, &snap.sockets))
             .map(|(i, _)| i)
             .collect();
 
@@ -2021,10 +1972,14 @@ impl AppState {
         let gap = dp(10.0, s);
         let inner_w = m.body.width - pad * 2.0;
 
-        // Top section: Network Adapter Cards in 2-column grid
+        let max_cards = 4;
         let mut y = m.body.y + pad;
         c.draw_text(
-            &format!("Network interfaces  •  {} active adapters", snap.interfaces.len()),
+            &if snap.interfaces.len() > max_cards {
+                format!("Network interfaces  •  {} of {} shown, busiest first", max_cards, snap.interfaces.len())
+            } else {
+                format!("Network interfaces  •  {}", snap.interfaces.len())
+            },
             RectF::new(pad, y, inner_w, dp(18.0, s)),
             self.fonts.small_bold,
             self.fonts.fmt_left_mid,
@@ -2035,7 +1990,6 @@ impl AppState {
         let cols = if inner_w > dp(740.0, s) { 2 } else { 1 };
         let card_w = (inner_w - gap * (cols - 1) as f32) / cols as f32;
         let card_h = dp(112.0, s);
-        let max_cards = 4;
 
         let shown = snap.interfaces.len().min(max_cards);
         for (i, nic) in snap.interfaces.iter().take(shown).enumerate() {
@@ -2155,7 +2109,7 @@ impl AppState {
             let act = if is_web {
                 HitAction::LaunchPort(sock.local_port)
             } else {
-                HitAction::OverviewPortClick(sock.local_port, sock.pid)
+                HitAction::OverviewPortClick(sock.local_port)
             };
             let hov = self.is_hovered(&act);
             c.fill_round_rect(tr, dp(8.0, s), if hov { theme::BG_ELEVATED } else { theme::BG_BASE });
@@ -2191,6 +2145,386 @@ impl AppState {
             self.push_zone(tr, act, true, false);
             tx += tile_w + dp(8.0, s);
         }
+    }
+
+    // ---------- TAB 5: LIVE ACTIVITY FEED ----------
+
+    fn draw_activity_tab(&mut self, c: &Canvas, m: &LayoutMetrics) {
+        let s = self.scale;
+        let pill_h = dp(26.0, s);
+        let pill_y = m.body.y + m.pad;
+        let mut px = m.pad;
+
+        let all_events: Vec<ActivityEvent> = self.activity.events().iter().cloned().collect();
+        let counts = [
+            all_events.len(),
+            all_events.iter().filter(|e| e.kind.is_listening()).count(),
+            all_events.iter().filter(|e| e.is_external).count(),
+            all_events.iter().filter(|e| e.kind.is_open()).count(),
+            all_events.iter().filter(|e| e.kind.is_closed()).count(),
+        ];
+
+        for (filt, cnt) in ActivityFilter::ALL.iter().zip(counts.iter()) {
+            let lbl = format!("{}  ({})", filt.label(), cnt);
+            let pw = c.measure_text_width(&lbl, self.fonts.small_bold, self.fonts.fmt_center_mid) + dp(22.0, s);
+            let pr = RectF::new(px, pill_y, pw, pill_h);
+            let act = HitAction::ActivityFilter(*filt);
+            let active = self.activity_filter == *filt;
+            let hov = self.is_hovered(&act);
+            c.fill_round_rect(
+                pr,
+                dp(6.0, s),
+                if active {
+                    theme::TEXT_PRIMARY
+                } else if hov {
+                    theme::BG_ELEVATED
+                } else {
+                    theme::BG_SURFACE
+                },
+            );
+            c.stroke_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else { theme::BORDER_SUBTLE }, 1.0);
+            c.draw_text(
+                &lbl,
+                pr,
+                if active { self.fonts.small_bold } else { self.fonts.small },
+                self.fonts.fmt_center_mid,
+                if active { theme::TEXT_ON_LIGHT } else { theme::TEXT_SECONDARY },
+            );
+            self.push_zone(pr, act, true, false);
+            px += pw + dp(6.0, s);
+        }
+
+        // Right-aligned Clear button + recorded counter
+        let clr_w = dp(86.0, s);
+        let clr_r = RectF::new(m.body.width - m.pad - clr_w, pill_y, clr_w, pill_h);
+        self.draw_button(c, clr_r, "Clear Feed", &HitAction::ActivityClear, None);
+
+        let rec_txt = format!("{} transitions observed (rolling 500)", format_count(self.activity.total_recorded()));
+        let rec_w = dp(260.0, s);
+        if clr_r.x - rec_w - dp(12.0, s) > px {
+            c.draw_text(
+                &rec_txt,
+                RectF::new(clr_r.x - rec_w - dp(10.0, s), pill_y, rec_w, pill_h),
+                self.fonts.tiny,
+                self.fonts.fmt_right_mid,
+                theme::TEXT_MUTED,
+            );
+        }
+
+        let content_y = pill_y + pill_h + dp(10.0, s);
+        let content_h = (m.body.bottom() - m.pad - content_y).max(80.0);
+        let side_w = dp(300.0, s).min(m.body.width * 0.30).max(dp(248.0, s));
+        let table_panel = RectF::new(m.pad, content_y, (m.body.width - side_w - m.pad * 3.0).max(200.0), content_h);
+        let side_panel = RectF::new(table_panel.right() + m.pad, content_y, side_w, content_h);
+
+        c.fill_round_rect(table_panel, dp(10.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(table_panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
+
+        let filter = Filter::parse(&self.search_query);
+        let filtered: Vec<&ActivityEvent> = all_events
+            .iter()
+            .filter(|ev| self.activity_filter.matches(ev) && filter.matches_activity(ev))
+            .collect();
+
+        let sb_w = dp(12.0, s);
+        let tw = table_panel.width - sb_w - dp(4.0, s);
+        let hdr_h = dp(34.0, s);
+        let row_h = dp(30.0, s);
+        let hdr_r = RectF::new(table_panel.x + 1.0, table_panel.y + 1.0, table_panel.width - 2.0, hdr_h);
+        c.fill_rect(hdr_r, theme::BG_CHROME);
+        c.draw_line(table_panel.x, hdr_r.bottom(), table_panel.right(), hdr_r.bottom(), theme::BORDER_SUBTLE, 1.0);
+
+        let c_time = dp(74.0, s);
+        let c_ev = dp(112.0, s);
+        let c_proto = dp(52.0, s);
+        let c_port = dp(108.0, s);
+        let c_pid = dp(60.0, s);
+        let rem = (tw - c_time - c_ev - c_proto - c_port - c_pid - dp(16.0, s)).max(dp(140.0, s));
+        let c_remote = (rem * 0.54).max(dp(84.0, s));
+        let c_proc = (rem - c_remote).max(dp(72.0, s));
+
+        let headers = [
+            ("Time", c_time, false),
+            ("Event", c_ev, false),
+            ("Proto", c_proto, false),
+            ("Local Port", c_port, false),
+            ("Remote Peer", c_remote, false),
+            ("Process", c_proc, false),
+            ("PID", c_pid, true),
+        ];
+        let mut cx = table_panel.x + dp(8.0, s);
+        for (lbl, cw, right) in headers {
+            self.draw_table_header_cell(c, RectF::new(cx, hdr_r.y, cw - dp(6.0, s), hdr_h), lbl, None, right);
+            cx += cw;
+        }
+
+        let list_r = RectF::new(
+            table_panel.x + 1.0,
+            hdr_r.bottom() + 1.0,
+            tw,
+            (table_panel.bottom() - hdr_r.bottom() - 2.0).max(10.0),
+        );
+        self.update_scroll_metrics(list_r, table_panel.right() - sb_w - dp(2.0, s), sb_w, filtered.len() as f32 * row_h);
+
+        c.set_clip(list_r);
+        let first_row = (self.scroll_y / row_h).floor().max(0.0) as usize;
+        let visible = (list_r.height / row_h).ceil() as usize + 2;
+
+        for (i, ev) in filtered.iter().enumerate().skip(first_row).take(visible) {
+            let y = list_r.y + i as f32 * row_h - self.scroll_y;
+            let rr = RectF::new(list_r.x, y, list_r.width, row_h);
+            let act = HitAction::ActivityRow(ev.id);
+            let selected = self.selected_activity == Some(ev.id);
+            let hov = self.is_hovered(&act);
+
+            let bg = if selected {
+                theme::BG_SELECTED
+            } else if hov {
+                theme::BG_ELEVATED
+            } else if i % 2 == 1 {
+                theme::BG_SURFACE_ALT
+            } else {
+                theme::BG_SURFACE
+            };
+            c.fill_rect(rr, bg);
+
+            let mut x = table_panel.x + dp(8.0, s);
+            c.draw_text(
+                &ev.timestamp,
+                RectF::new(x, y, c_time - dp(6.0, s), row_h),
+                self.fonts.mono,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_MUTED,
+            );
+            x += c_time;
+
+            c.fill_circle(x + dp(5.0, s), y + row_h * 0.5, dp(3.2, s), ev.kind.accent());
+            c.draw_text(
+                ev.kind.label(),
+                RectF::new(x + dp(14.0, s), y, c_ev - dp(18.0, s), row_h),
+                self.fonts.tiny,
+                self.fonts.fmt_left_mid,
+                ev.kind.accent(),
+            );
+            x += c_ev;
+
+            c.draw_text(
+                ev.proto.label(),
+                RectF::new(x, y, c_proto - dp(6.0, s), row_h),
+                self.fonts.mono,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_SECONDARY,
+            );
+            x += c_proto;
+
+            c.draw_text(
+                &format!(":{}", ev.local_port),
+                RectF::new(x, y, dp(52.0, s), row_h),
+                self.fonts.mono_bold,
+                self.fonts.fmt_left_mid,
+                if ev.kind.is_listening() { theme::ACCENT_PRIMARY } else { theme::TEXT_PRIMARY },
+            );
+            if let Some(svc) = ev.service {
+                let sb = RectF::new(x + dp(52.0, s), y + dp(6.0, s), dp(50.0, s), dp(18.0, s));
+                c.fill_round_rect(sb, dp(4.0, s), theme::BG_ELEVATED);
+                c.draw_text(svc, sb, self.fonts.tiny, self.fonts.fmt_center_mid, theme::TEXT_SECONDARY);
+            }
+            x += c_port;
+
+            let rem_str = if ev.remote_port > 0 {
+                format!("{}:{}", ev.remote_addr, ev.remote_port)
+            } else {
+                ev.remote_addr.clone()
+            };
+            c.draw_text(
+                &rem_str,
+                RectF::new(x, y, c_remote - dp(6.0, s), row_h),
+                self.fonts.mono,
+                self.fonts.fmt_left_mid,
+                if ev.is_external { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
+            );
+            x += c_remote;
+
+            c.draw_text(
+                &ev.process_name,
+                RectF::new(x, y, c_proc - dp(6.0, s), row_h),
+                self.fonts.body_bold,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_PRIMARY,
+            );
+            x += c_proc;
+
+            c.draw_text(
+                &ev.pid.to_string(),
+                RectF::new(x, y, c_pid - dp(6.0, s), row_h),
+                self.fonts.mono,
+                self.fonts.fmt_right_mid,
+                theme::TEXT_MUTED,
+            );
+
+            let y0 = rr.y.max(list_r.y);
+            let y1 = rr.bottom().min(list_r.bottom());
+            if y1 > y0 {
+                self.push_zone(RectF::new(rr.x, y0, rr.width, y1 - y0), act, true, false);
+            }
+        }
+        c.reset_clip();
+
+        if filtered.is_empty() {
+            let msg = if all_events.is_empty() {
+                "Watching live socket transitions — new ports and connections appear here"
+            } else {
+                "No activity events match the current filter"
+            };
+            c.draw_text(
+                msg,
+                list_r,
+                self.fonts.body,
+                self.fonts.fmt_center_mid,
+                theme::TEXT_MUTED,
+            );
+        }
+        self.draw_scrollbar(c);
+
+        let shown = self
+            .selected_activity
+            .and_then(|id| filtered.iter().copied().find(|e| e.id == id))
+            .or_else(|| filtered.first().copied());
+        self.draw_activity_inspector(c, side_panel, shown);
+    }
+
+    fn draw_activity_inspector(&mut self, c: &Canvas, panel: RectF, ev_opt: Option<&ActivityEvent>) {
+        let s = self.scale;
+        let pad = dp(14.0, s);
+        c.fill_round_rect(panel, dp(10.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
+
+        c.draw_text(
+            "Event inspector",
+            RectF::new(panel.x + pad, panel.y + dp(12.0, s), panel.width - pad * 2.0, dp(16.0, s)),
+            self.fonts.small_bold,
+            self.fonts.fmt_left_mid,
+            theme::TEXT_SECONDARY,
+        );
+
+        let Some(ev) = ev_opt else {
+            c.draw_text(
+                "Select an event to inspect",
+                panel,
+                self.fonts.small,
+                self.fonts.fmt_center_mid,
+                theme::TEXT_MUTED,
+            );
+            return;
+        };
+
+        let mut y = panel.y + dp(34.0, s);
+        let w = panel.width - pad * 2.0;
+
+        let title = format!("{}:{}", ev.proto.label(), ev.local_port);
+        c.draw_text(&title, RectF::new(panel.x + pad, y, w * 0.50, dp(28.0, s)), self.fonts.hero, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
+        let sb = RectF::new(panel.right() - pad - dp(108.0, s), y + dp(4.0, s), dp(108.0, s), dp(20.0, s));
+        c.fill_round_rect(sb, dp(5.0, s), theme::BG_ELEVATED);
+        c.stroke_round_rect(sb, dp(5.0, s), theme::BORDER_STRONG, 1.0);
+        c.draw_text(ev.kind.label(), sb, self.fonts.tiny, self.fonts.fmt_center_mid, ev.kind.accent());
+        y += dp(36.0, s);
+
+        let rdns_label = if ev.is_external {
+            match self.rdns.query(&ev.remote_addr, self.hwnd, self.config.redact) {
+                RdnsResult::Resolved(host) => host,
+                RdnsResult::Pending => String::from("Resolving PTR..."),
+                RdnsResult::NoPtr => String::from("No PTR record"),
+                RdnsResult::Skipped => String::from("Local / Private"),
+            }
+        } else {
+            String::from("Local / Listening")
+        };
+
+        let kv_rows = [
+            ("Observed at", ev.timestamp.clone()),
+            ("Process", format!("{}  (PID {})", ev.process_name, ev.pid)),
+            ("Local endpoint", format!("{}:{}", ev.local_addr, ev.local_port)),
+            (
+                "Remote peer",
+                if ev.remote_port > 0 {
+                    format!("{}:{}", ev.remote_addr, ev.remote_port)
+                } else {
+                    String::from("Any / Listening")
+                },
+            ),
+            ("Reverse DNS", rdns_label),
+            (
+                "Executable",
+                if ev.exe_path.is_empty() {
+                    String::from("System / Protected")
+                } else {
+                    ev.exe_path.clone()
+                },
+            ),
+        ];
+
+        let card_h = dp(36.0, s);
+        for (k, v) in kv_rows {
+            if y + card_h > panel.bottom() - dp(104.0, s) {
+                break;
+            }
+            let r = RectF::new(panel.x + pad, y, w, card_h);
+            c.fill_round_rect(r, dp(6.0, s), theme::BG_BASE);
+            c.draw_text(k, RectF::new(r.x + dp(9.0, s), r.y + dp(2.0, s), r.width - dp(16.0, s), dp(13.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+            c.draw_text(
+                &v,
+                RectF::new(r.x + dp(9.0, s), r.y + dp(17.0, s), r.width - dp(16.0, s), dp(16.0, s)),
+                self.fonts.small_bold,
+                if k == "Executable" { self.fonts.fmt_path_mid } else { self.fonts.fmt_left_mid },
+                if k == "Reverse DNS" && ev.is_external { theme::ACCENT_CYAN } else { theme::TEXT_PRIMARY },
+            );
+            y += card_h + dp(5.0, s);
+        }
+
+        let btn_h = dp(30.0, s);
+        let gap = dp(7.0, s);
+        let half_w = (w - gap) * 0.5;
+        let row2_y = panel.bottom() - pad - btn_h;
+        let row1_y = row2_y - gap - btn_h;
+
+        self.draw_button(
+            c,
+            RectF::new(panel.x + pad, row1_y, half_w, btn_h),
+            "Filter PID",
+            &HitAction::ActionFilterPid(ev.pid),
+            Some(theme::ACCENT_CYAN),
+        );
+        self.draw_button(
+            c,
+            RectF::new(panel.x + pad + half_w + gap, row1_y, half_w, btn_h),
+            "Copy Event",
+            &HitAction::ActionCopy(ev.summary_line()),
+            None,
+        );
+        if !ev.exe_path.is_empty() {
+            self.draw_button(
+                c,
+                RectF::new(panel.x + pad, row2_y, half_w, btn_h),
+                "Reveal Exe",
+                &HitAction::ActionReveal(ev.exe_path.clone()),
+                None,
+            );
+        } else {
+            self.draw_button(
+                c,
+                RectF::new(panel.x + pad, row2_y, half_w, btn_h),
+                "Copy PID",
+                &HitAction::ActionCopy(ev.pid.to_string()),
+                None,
+            );
+        }
+        self.draw_button(
+            c,
+            RectF::new(panel.x + pad + half_w + gap, row2_y, half_w, btn_h),
+            "End Process",
+            &HitAction::ActionKill(ev.pid),
+            Some(theme::ACCENT_ROSE),
+        );
     }
 
     fn draw_table_header_cell(
@@ -2310,7 +2644,7 @@ impl AppState {
         }
 
         c.draw_text(
-            "Space: Pause  •  1-4: Views  •  Ctrl+F: Search  •  Right-Click: Actions",
+            "Space: Pause  •  1-5: Views  •  Ctrl+F: Search  •  Right-Click: Actions",
             RectF::new(m.status_bar.width * 0.58, m.status_bar.y, m.status_bar.width * 0.42 - pad, m.status_bar.height),
             self.fonts.tiny,
             self.fonts.fmt_right_mid,
@@ -2319,94 +2653,6 @@ impl AppState {
     }
 
     // ---------- Context Menu & Input ----------
-
-    fn show_socket_context_menu(&mut self, sock: &SocketEntry, client_x: i32, client_y: i32) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            if sock.state == SocketState::Listen && is_http_launchable_port(sock.local_port) {
-                let s = to_wide(&format!("Open http://localhost:{} in Browser", sock.local_port));
-                AppendMenuW(menu, MF_STRING, CMD_OPEN_URL as usize, s.as_ptr());
-            }
-            let s_cpy = to_wide("Copy Endpoint Info");
-            AppendMenuW(menu, MF_STRING, CMD_COPY_ENDPOINT as usize, s_cpy.as_ptr());
-            let s_filt = to_wide(&format!("Filter by PID {}", sock.pid));
-            AppendMenuW(menu, MF_STRING, CMD_FILTER_PID as usize, s_filt.as_ptr());
-            if !sock.exe_path.is_empty() {
-                let s_rev = to_wide("Reveal Executable in Explorer");
-                AppendMenuW(menu, MF_STRING, CMD_REVEAL_EXE as usize, s_rev.as_ptr());
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            let s_kill = to_wide(&format!("End Process '{}' (PID {})...", sock.process_name, sock.pid));
-            let flags = if sock.pid <= 4 { MF_STRING | MF_GRAYED } else { MF_STRING };
-            AppendMenuW(menu, flags, CMD_KILL_PROC as usize, s_kill.as_ptr());
-
-            let mut pt = POINT { x: client_x, y: client_y };
-            ClientToScreen(self.hwnd, &mut pt);
-            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, self.hwnd, null());
-            DestroyMenu(menu);
-
-            match cmd {
-                CMD_OPEN_URL => self.action_launch_port(sock.local_port),
-                CMD_COPY_ENDPOINT => {
-                    copy_to_clipboard(self.hwnd, &sock.endpoint_string());
-                    self.set_toast("Copied endpoint info to clipboard".to_string(), theme::ACCENT_CYAN);
-                    self.invalidate();
-                }
-                CMD_FILTER_PID => {
-                    self.search_query = sock.pid.to_string();
-                    self.switch_tab(ViewTab::Sockets);
-                }
-                CMD_REVEAL_EXE => reveal_in_explorer(self.hwnd, &sock.exe_path),
-                CMD_KILL_PROC => self.action_kill_pid(sock.pid, &sock.process_name),
-                _ => {}
-            }
-        }
-    }
-
-    fn show_process_context_menu(&mut self, pid: u32, name: &str, exe_path: &str, client_x: i32, client_y: i32) {
-        unsafe {
-            let menu = CreatePopupMenu();
-            if menu.is_null() {
-                return;
-            }
-            let s_filt = to_wide(&format!("Show Open Sockets for PID {}", pid));
-            AppendMenuW(menu, MF_STRING, CMD_FILTER_PID as usize, s_filt.as_ptr());
-            if !exe_path.is_empty() {
-                let s_rev = to_wide("Reveal Executable in Explorer");
-                AppendMenuW(menu, MF_STRING, CMD_REVEAL_EXE as usize, s_rev.as_ptr());
-                let s_cpy = to_wide("Copy Executable Path");
-                AppendMenuW(menu, MF_STRING, CMD_COPY_ENDPOINT as usize, s_cpy.as_ptr());
-            }
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            let s_kill = to_wide(&format!("End Process '{}' (PID {})...", name, pid));
-            let flags = if pid <= 4 { MF_STRING | MF_GRAYED } else { MF_STRING };
-            AppendMenuW(menu, flags, CMD_KILL_PROC as usize, s_kill.as_ptr());
-
-            let mut pt = POINT { x: client_x, y: client_y };
-            ClientToScreen(self.hwnd, &mut pt);
-            let cmd = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, self.hwnd, null());
-            DestroyMenu(menu);
-
-            match cmd {
-                CMD_FILTER_PID => {
-                    self.search_query = pid.to_string();
-                    self.sock_filter = SocketFilter::All;
-                    self.switch_tab(ViewTab::Sockets);
-                }
-                CMD_REVEAL_EXE => reveal_in_explorer(self.hwnd, exe_path),
-                CMD_COPY_ENDPOINT => {
-                    copy_to_clipboard(self.hwnd, exe_path);
-                    self.set_toast(format!("Copied path: {}", exe_path), theme::ACCENT_CYAN);
-                    self.invalidate();
-                }
-                CMD_KILL_PROC => self.action_kill_pid(pid, name),
-                _ => {}
-            }
-        }
-    }
 
     fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
         for (i, z) in self.hit_zones.iter().enumerate().rev() {
@@ -2418,6 +2664,7 @@ impl AppState {
     }
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
+        self.mouse = Some((x, y));
         let mut tme = TRACKMOUSEEVENT {
             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE,
@@ -2436,9 +2683,7 @@ impl AppState {
             return;
         }
 
-        let nz = self.hit_test(x, y);
-        if nz != self.hovered_zone {
-            self.hovered_zone = nz;
+        if self.update_hovered_zone() {
             self.invalidate();
         }
     }
@@ -2452,7 +2697,7 @@ impl AppState {
             match act {
                 HitAction::TogglePause => self.toggle_pause(),
                 HitAction::CycleRate => self.cycle_rate(),
-                HitAction::Export => self.action_export(),
+                HitAction::Export => self.deferred = Some(Deferred::Export),
                 HitAction::SearchBox => {
                     self.search_focused = true;
                     self.anim_started = Instant::now();
@@ -2470,6 +2715,22 @@ impl AppState {
                     self.active_tab = ViewTab::Sockets;
                     self.invalidate();
                 }
+                HitAction::ActivityFilter(f) => {
+                    self.activity_filter = f;
+                    self.scroll_y = 0.0;
+                    self.invalidate();
+                }
+                HitAction::ActivityClear => {
+                    self.activity.clear();
+                    self.selected_activity = None;
+                    self.scroll_y = 0.0;
+                    self.set_toast("Cleared live activity feed".to_string(), theme::ACCENT_CYAN);
+                    self.invalidate();
+                }
+                HitAction::ActivityRow(id) => {
+                    self.selected_activity = Some(id);
+                    self.invalidate();
+                }
                 HitAction::SortHeader(col) => {
                     if self.sort_col == col {
                         self.sort_desc = !self.sort_desc;
@@ -2480,39 +2741,27 @@ impl AppState {
                     self.scroll_y = 0.0;
                     self.invalidate();
                 }
-                HitAction::SocketRow(si) => {
-                    self.selected_socket = Some(si);
+                HitAction::SocketRow(key) => {
+                    self.selected_socket = Some(key);
                     self.invalidate();
                 }
                 HitAction::ProcessRow(pid) => {
                     self.selected_pid = Some(pid);
                     self.invalidate();
                 }
-                HitAction::OverviewPortClick(port, _pid) => {
-                    self.search_query = port.to_string();
-                    self.sock_filter = SocketFilter::All;
-                    self.switch_tab(ViewTab::Sockets);
-                }
-                HitAction::OverviewProcClick(pid) => {
-                    self.search_query = pid.to_string();
-                    self.sock_filter = SocketFilter::All;
-                    self.switch_tab(ViewTab::Sockets);
-                }
-                HitAction::LaunchPort(port) => self.action_launch_port(port),
-                HitAction::ActionCopy(txt) => {
-                    copy_to_clipboard(self.hwnd, &txt);
-                    self.set_toast("Copied to clipboard".to_string(), theme::ACCENT_CYAN);
-                    self.invalidate();
-                }
-                HitAction::ActionReveal(path) => reveal_in_explorer(self.hwnd, &path),
-                HitAction::ActionKill(pid, name) => self.action_kill_pid(pid, &name),
-                HitAction::ActionFilterPid(pid) => {
-                    self.search_query = pid.to_string();
-                    self.scroll_y = 0.0;
-                    self.invalidate();
-                }
+                HitAction::OverviewPortClick(port) => self.show_sockets_for(format!("port:{}", port)),
+                HitAction::OverviewProcClick(pid) => self.show_sockets_for(format!("pid:{}", pid)),
+                HitAction::LaunchPort(port) => self.open_port(port),
+                HitAction::ActionCopy(txt) => self.copy(&txt),
+                HitAction::ActionReveal(path) => self.deferred = Some(Deferred::Reveal(path)),
+                HitAction::ActionKill(pid) => self.deferred = Some(Deferred::Kill(pid)),
+                HitAction::ActionFilterPid(pid) => self.show_sockets_for(format!("pid:{}", pid)),
                 HitAction::ScrollbarTrack => {
                     if self.scroll_info.max_scroll > 0.5 {
+                        // Keep receiving moves while the button is down, even outside the window
+                        unsafe {
+                            SetCapture(self.hwnd);
+                        }
                         if self.scroll_info.thumb.contains(x, y) {
                             self.dragging_scroll = true;
                             self.drag_scroll_offset = y - self.scroll_info.thumb.y;
@@ -2535,48 +2784,78 @@ impl AppState {
         }
     }
 
-    fn on_left_dblclk(&mut self, x: f32, y: f32) {
-        if let Some(zi) = self.hit_test(x, y) {
-            match self.hit_zones[zi].action.clone() {
-                HitAction::SocketRow(si) => {
-                    if let Some(sock) = self.snapshot.as_ref().and_then(|s| s.sockets.get(si)).cloned() {
-                        if sock.state == SocketState::Listen && is_http_launchable_port(sock.local_port) {
-                            self.action_launch_port(sock.local_port);
-                        } else if !sock.exe_path.is_empty() {
-                            reveal_in_explorer(self.hwnd, &sock.exe_path);
-                        }
-                    }
-                }
-                HitAction::ProcessRow(pid) => {
-                    self.search_query = pid.to_string();
-                    self.sock_filter = SocketFilter::All;
-                    self.switch_tab(ViewTab::Sockets);
-                }
-                _ => {}
+    fn socket(&self, key: &SocketKey) -> Option<&SocketEntry> {
+        self.snapshot.as_ref()?.sockets.iter().find(|s| s.key() == *key)
+    }
+
+    fn process(&self, pid: u32) -> Option<&ProcessEntry> {
+        self.snapshot.as_ref()?.processes.iter().find(|p| p.pid == pid)
+    }
+
+    fn on_left_up(&mut self) {
+        if self.dragging_scroll {
+            self.dragging_scroll = false;
+            unsafe {
+                ReleaseCapture();
             }
+            self.invalidate();
+        }
+    }
+
+    fn on_left_dblclk(&mut self, x: f32, y: f32) {
+        let Some(zi) = self.hit_test(x, y) else {
+            return;
+        };
+        match self.hit_zones[zi].action.clone() {
+            HitAction::SocketRow(key) => {
+                let Some(sock) = self.socket(&key).cloned() else {
+                    return;
+                };
+                if sock.state == SocketState::Listen && is_http_launchable_port(sock.local_port) {
+                    self.open_port(sock.local_port);
+                } else if !sock.exe_path.is_empty() {
+                    self.deferred = Some(Deferred::Reveal(sock.exe_path));
+                }
+            }
+            HitAction::ProcessRow(pid) => self.show_sockets_for(format!("pid:{}", pid)),
+            HitAction::ActivityRow(id) => {
+                if let Some(pid) = self.activity.events().iter().find(|e| e.id == id).map(|e| e.pid) {
+                    self.show_sockets_for(format!("pid:{}", pid));
+                }
+            }
+            // Windows reports the second of two quick clicks as a double-click; these controls are
+            // clicked repeatedly, so it has to count as a click.
+            HitAction::SortHeader(_)
+            | HitAction::CycleRate
+            | HitAction::TogglePause
+            | HitAction::ScrollbarTrack
+            | HitAction::SearchBox => self.on_left_down(x, y),
+            _ => {}
         }
     }
 
     fn on_right_up(&mut self, x: i32, y: i32) {
-        if let Some(zi) = self.hit_test(x as f32, y as f32) {
-            match self.hit_zones[zi].action.clone() {
-                HitAction::SocketRow(si) => {
-                    self.selected_socket = Some(si);
-                    self.invalidate();
-                    if let Some(sock) = self.snapshot.as_ref().and_then(|s| s.sockets.get(si)).cloned() {
-                        self.show_socket_context_menu(&sock, x, y);
-                    }
-                }
-                HitAction::ProcessRow(pid) => {
-                    self.selected_pid = Some(pid);
-                    self.invalidate();
-                    if let Some(p) = self.snapshot.as_ref().and_then(|s| s.processes.iter().find(|p| p.pid == pid)).cloned() {
-                        self.show_process_context_menu(p.pid, &p.name, &p.exe_path, x, y);
-                    }
-                }
-                _ => {}
+        let Some(zi) = self.hit_test(x as f32, y as f32) else {
+            return;
+        };
+        match self.hit_zones[zi].action.clone() {
+            HitAction::SocketRow(key) => {
+                self.deferred = self
+                    .socket(&key)
+                    .cloned()
+                    .map(|socket| Deferred::SocketMenu { socket, x, y });
+                self.selected_socket = Some(key);
             }
+            HitAction::ProcessRow(pid) => {
+                self.selected_pid = Some(pid);
+                self.deferred = self
+                    .process(pid)
+                    .cloned()
+                    .map(|process| Deferred::ProcessMenu { process, x, y });
+            }
+            _ => return,
         }
+        self.invalidate();
     }
 
     fn on_mouse_wheel(&mut self, delta: i16) {
@@ -2639,11 +2918,7 @@ impl AppState {
 
         match vk {
             VK_SPACE => self.toggle_pause(),
-            VK_F5 => {
-                if let Some(h) = &self.telemetry {
-                    h.force_refresh.store(true, Ordering::Release);
-                }
-            }
+            VK_F5 => self.request_sample(),
             VK_ESCAPE => {
                 if !self.search_query.is_empty() || self.sock_filter != SocketFilter::All {
                     self.search_query.clear();
@@ -2656,6 +2931,7 @@ impl AppState {
             0x32 => self.switch_tab(ViewTab::Sockets),
             0x33 => self.switch_tab(ViewTab::Processes),
             0x34 => self.switch_tab(ViewTab::Interfaces),
+            0x35 => self.switch_tab(ViewTab::Activity),
             VK_DOWN => {
                 self.scroll_y = (self.scroll_y + dp(48.0, self.scale)).clamp(0.0, self.scroll_info.max_scroll);
                 self.invalidate();
@@ -2709,8 +2985,7 @@ impl AppState {
     }
 
     fn on_set_cursor(&self) -> bool {
-        let cur = if let Some(zi) = self.hovered_zone {
-            let z = &self.hit_zones[zi];
+        let cur = if let Some(z) = &self.hovered_zone {
             if z.ibeam {
                 IDC_IBEAM
             } else if z.pointer {
@@ -2751,6 +3026,189 @@ pub unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let result = handle_message(hwnd, msg, wparam, lparam);
+    run_deferred(hwnd);
+    result
+}
+
+/// Borrows the window's state for one short step. Never hold the result across a modal call.
+unsafe fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(f(&mut *ptr))
+    }
+}
+
+unsafe fn toast(hwnd: HWND, message: String, color: u32) {
+    with_state(hwnd, |s| {
+        s.set_toast(message, color);
+        s.invalidate();
+    });
+}
+
+unsafe fn run_deferred(hwnd: HWND) {
+    let Some(action) = with_state(hwnd, |s| s.deferred.take()).flatten() else {
+        return;
+    };
+    match action {
+        Deferred::Export => export_snapshot(hwnd),
+        Deferred::OpenUrl(url) => open_url(hwnd, &url),
+        Deferred::Reveal(path) => reveal_in_explorer(hwnd, &path),
+        Deferred::Kill(pid) => end_process(hwnd, pid),
+        Deferred::SocketMenu { socket, x, y } => show_socket_menu(hwnd, &socket, x, y),
+        Deferred::ProcessMenu { process, x, y } => show_process_menu(hwnd, &process, x, y),
+    }
+}
+
+unsafe fn export_snapshot(hwnd: HWND) {
+    // Export what was on screen when the button was pressed, however long the dialog stays open.
+    let Some((snapshot, activity, is_activity_tab)) = with_state(hwnd, |s| {
+        s.snapshot.clone().map(|snap| {
+            let events: Vec<ActivityEvent> = s.activity.events().iter().cloned().collect();
+            (snap, events, s.active_tab == ViewTab::Activity)
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    let default_name = if is_activity_tab {
+        "portpulse_activity.csv"
+    } else {
+        "portpulse_snapshot.csv"
+    };
+    let Some(path) = save_file_dialog(hwnd, default_name) else {
+        return;
+    };
+    match snapshot.export_report_with_activity(&path, &activity, is_activity_tab) {
+        Ok(()) => toast(hwnd, format!("Exported snapshot to {}", path), theme::ACCENT_EMERALD),
+        Err(e) => toast(hwnd, format!("Export failed: {}", e), theme::ACCENT_ROSE),
+    }
+}
+
+unsafe fn end_process(hwnd: HWND, pid: u32) {
+    if pid <= 4 {
+        toast(hwnd, "That socket belongs to Windows itself".to_string(), theme::ACCENT_AMBER);
+        return;
+    }
+    let Some((name, start_time)) = with_state(hwnd, |s| {
+        s.process(pid).map(|p| (p.name.clone(), p.start_time))
+    })
+    .flatten() else {
+        toast(hwnd, format!("PID {} has already exited", pid), theme::ACCENT_AMBER);
+        return;
+    };
+    let target = match KillTarget::open(pid, start_time) {
+        Ok(target) => target,
+        Err(e) => {
+            let reason = match e {
+                KillError::Gone => format!("'{}' (PID {}) has already exited", name, pid),
+                KillError::Critical => format!("Windows cannot run without '{}'; not ending it", name),
+                KillError::AccessDenied => {
+                    format!("Access denied to '{}' (PID {}). Try running PortPulse as administrator", name, pid)
+                }
+            };
+            toast(hwnd, reason, theme::ACCENT_ROSE);
+            return;
+        }
+    };
+    let question = format!(
+        "End '{}' (PID {})?\n\nUnsaved work in this process will be lost.",
+        name, pid
+    );
+    if !confirm_dialog(hwnd, "End Process", &question) {
+        return;
+    }
+    if target.terminate() {
+        toast(hwnd, format!("Ended '{}' (PID {})", name, pid), theme::ACCENT_EMERALD);
+        with_state(hwnd, |s| s.request_sample());
+    } else {
+        toast(hwnd, format!("Could not end '{}' (PID {})", name, pid), theme::ACCENT_ROSE);
+    }
+}
+
+/// Shows a popup menu and returns the chosen command, or 0. An empty label adds a separator.
+unsafe fn popup_menu(hwnd: HWND, items: &[(i32, String, bool)], x: i32, y: i32) -> i32 {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return 0;
+    }
+    for (id, label, enabled) in items {
+        if label.is_empty() {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        } else {
+            let text = to_wide(label);
+            let flags = if *enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+            AppendMenuW(menu, flags, *id as usize, text.as_ptr());
+        }
+    }
+    let mut pt = POINT { x, y };
+    ClientToScreen(hwnd, &mut pt);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        null(),
+    );
+    DestroyMenu(menu);
+    cmd
+}
+
+unsafe fn show_socket_menu(hwnd: HWND, sock: &SocketEntry, x: i32, y: i32) {
+    let mut items = Vec::new();
+    if sock.state == SocketState::Listen && is_http_launchable_port(sock.local_port) {
+        items.push((CMD_OPEN_URL, format!("Open localhost:{} in Browser", sock.local_port), true));
+    }
+    items.push((CMD_COPY, "Copy Endpoint Info".to_string(), true));
+    items.push((CMD_FILTER_PID, format!("Show Sockets of PID {}", sock.pid), true));
+    if !sock.exe_path.is_empty() {
+        items.push((CMD_REVEAL_EXE, "Reveal Executable in Explorer".to_string(), true));
+    }
+    items.push((0, String::new(), true));
+    items.push((
+        CMD_KILL_PROC,
+        format!("End Process '{}' (PID {})...", sock.process_name, sock.pid),
+        sock.pid > 4,
+    ));
+
+    let cmd = popup_menu(hwnd, &items, x, y);
+    with_state(hwnd, |s| match cmd {
+        CMD_OPEN_URL => s.open_port(sock.local_port),
+        CMD_COPY => s.copy(&sock.endpoint_string()),
+        CMD_FILTER_PID => s.show_sockets_for(format!("pid:{}", sock.pid)),
+        CMD_REVEAL_EXE => s.deferred = Some(Deferred::Reveal(sock.exe_path.clone())),
+        CMD_KILL_PROC => s.deferred = Some(Deferred::Kill(sock.pid)),
+        _ => {}
+    });
+    run_deferred(hwnd);
+}
+
+unsafe fn show_process_menu(hwnd: HWND, process: &ProcessEntry, x: i32, y: i32) {
+    let pid = process.pid;
+    let mut items = vec![(CMD_FILTER_PID, format!("Show Sockets of PID {}", pid), true)];
+    if !process.exe_path.is_empty() {
+        items.push((CMD_REVEAL_EXE, "Reveal Executable in Explorer".to_string(), true));
+        items.push((CMD_COPY, "Copy Executable Path".to_string(), true));
+    }
+    items.push((0, String::new(), true));
+    items.push((CMD_KILL_PROC, format!("End Process '{}' (PID {})...", process.name, pid), pid > 4));
+
+    let cmd = popup_menu(hwnd, &items, x, y);
+    with_state(hwnd, |s| match cmd {
+        CMD_FILTER_PID => s.show_sockets_for(format!("pid:{}", pid)),
+        CMD_REVEAL_EXE => s.deferred = Some(Deferred::Reveal(process.exe_path.clone())),
+        CMD_COPY => s.copy(&process.exe_path),
+        CMD_KILL_PROC => s.deferred = Some(Deferred::Kill(pid)),
+        _ => {}
+    });
+    run_deferred(hwnd);
+}
+
+unsafe fn handle_message(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == WM_CREATE {
         let cs = lparam as *const CreateStructPrefix;
         if !cs.is_null() {
@@ -2810,6 +3268,10 @@ pub unsafe extern "system" fn wnd_proc(
             state.on_telemetry_tick();
             0
         }
+        WM_APP_RDNS => {
+            state.invalidate();
+            0
+        }
         WM_TIMER => {
             state.on_timer();
             0
@@ -2819,8 +3281,8 @@ pub unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MOUSELEAVE => {
+            state.mouse = None;
             state.hovered_zone = None;
-            state.dragging_scroll = false;
             state.invalidate();
             0
         }
@@ -2829,7 +3291,7 @@ pub unsafe extern "system" fn wnd_proc(
             0
         }
         WM_LBUTTONUP => {
-            state.dragging_scroll = false;
+            state.on_left_up();
             0
         }
         WM_LBUTTONDBLCLK => {

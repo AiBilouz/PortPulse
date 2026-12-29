@@ -1,4 +1,4 @@
-/// Anodized Neutral Graphite + Signal Amber Precision Console palette & DPI helpers.
+//! Colour palette and DPI helpers.
 
 pub const BG_BASE: u32 = 0xFF121214;        // Matte anodized graphite canvas
 pub const BG_CHROME: u32 = 0xFF0C0C0E;      // Deepest chassis top bar & status bar

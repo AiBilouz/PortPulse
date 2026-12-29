@@ -1,32 +1,33 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::activity::ActivityEvent;
 use crate::format::{
-    csv_escape, format_ipv4, format_ipv6, format_mac, json_escape, mib_port_to_u16,
-    well_known_service,
+    csv_escape, format_mac, json_escape, mib_port_to_u16, well_known_service,
 };
 use crate::ring::RingHistory;
 use crate::theme;
 use crate::win32::{
-    CloseHandle, CreateToolhelp32Snapshot, GetExtendedTcpTable, GetExtendedUdpTable, GetIfTable,
-    GetProcessMemoryInfo, GetProcessTimes, GetSystemTimes, GetTickCount64, GlobalMemoryStatusEx,
-    OpenProcess, PostMessageW, Process32FirstW, Process32NextW, QueryFullProcessImageNameW,
-    AF_INET, AF_INET6, ERROR_INSUFFICIENT_BUFFER, FILETIME, HWND, INVALID_HANDLE_VALUE,
-    MEMORYSTATUSEX, MIB_IFROW, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID, MIB_UDP6ROW_OWNER_PID,
-    MIB_UDPROW_OWNER_PID, NO_ERROR, PROCESSENTRY32W, PROCESS_MEMORY_COUNTERS,
+    CloseHandle, CreateToolhelp32Snapshot, FreeMibTable, GetExtendedTcpTable, GetExtendedUdpTable,
+    GetIfTable2, GetProcessMemoryInfo, GetProcessTimes, GetSystemTimes, GetTickCount64,
+    GlobalMemoryStatusEx, OpenProcess, PostMessageW, Process32FirstW, Process32NextW,
+    QueryFullProcessImageNameW, AF_INET, AF_INET6, ERROR_INSUFFICIENT_BUFFER, FILETIME, HWND,
+    INVALID_HANDLE_VALUE, MEMORYSTATUSEX, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
+    MIB_UDP6ROW_OWNER_PID, MIB_UDPROW_OWNER_PID, NO_ERROR, PROCESSENTRY32W, PROCESS_MEMORY_COUNTERS,
     PROCESS_QUERY_LIMITED_INFORMATION, TCP_TABLE_OWNER_PID_ALL, TH32CS_SNAPPROCESS,
     UDP_TABLE_OWNER_PID, WM_APP_TELEMETRY,
 };
 
 pub const HISTORY_LEN: usize = 90;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Protocol {
     Tcp4,
     Tcp6,
@@ -50,14 +51,6 @@ impl Protocol {
 
     pub const fn is_udp(self) -> bool {
         matches!(self, Protocol::Udp4 | Protocol::Udp6)
-    }
-
-    #[allow(dead_code)]
-    pub const fn accent(self) -> u32 {
-        match self {
-            Protocol::Tcp4 | Protocol::Tcp6 => theme::ACCENT_CYAN,
-            Protocol::Udp4 | Protocol::Udp6 => theme::ACCENT_VIOLET,
-        }
     }
 }
 
@@ -105,7 +98,6 @@ impl SocketState {
         }
     }
 
-    #[allow(dead_code)]
     pub const fn accent(self) -> u32 {
         match self {
             SocketState::Listen => theme::ACCENT_EMERALD,
@@ -118,6 +110,16 @@ impl SocketState {
             SocketState::Closed => theme::ACCENT_SLATE,
         }
     }
+}
+
+/// Identifies a socket across samples. The socket list is rebuilt and re-sorted every tick, so an
+/// index into it does not.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SocketKey {
+    proto: Protocol,
+    local: (String, u16),
+    remote: (String, u16),
+    pid: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -136,6 +138,15 @@ pub struct SocketEntry {
 }
 
 impl SocketEntry {
+    pub fn key(&self) -> SocketKey {
+        SocketKey {
+            proto: self.proto,
+            local: (self.local_addr.clone(), self.local_port),
+            remote: (self.remote_addr.clone(), self.remote_port),
+            pid: self.pid,
+        }
+    }
+
     pub fn endpoint_string(&self) -> String {
         if self.remote_port > 0 {
             format!(
@@ -164,6 +175,8 @@ impl SocketEntry {
 #[derive(Clone, Debug)]
 pub struct ProcessEntry {
     pub pid: u32,
+    /// Creation time as a FILETIME, or 0 when Windows denies access.
+    pub start_time: u64,
     pub name: String,
     pub exe_path: String,
     pub cpu_pct: f32,
@@ -175,8 +188,6 @@ pub struct ProcessEntry {
 
 #[derive(Clone, Debug)]
 pub struct InterfaceEntry {
-    #[allow(dead_code)]
-    pub index: u32,
     pub name: String,
     pub kind: &'static str,
     pub is_loopback: bool,
@@ -209,33 +220,38 @@ pub struct TelemetrySnapshot {
     pub count_udp: usize,
     pub count_external: usize,
     pub cpu_history: RingHistory<HISTORY_LEN>,
-    #[allow(dead_code)]
-    pub mem_history: RingHistory<HISTORY_LEN>,
     pub rx_history: RingHistory<HISTORY_LEN>,
     pub tx_history: RingHistory<HISTORY_LEN>,
 }
 
 impl TelemetrySnapshot {
-    /// Masks user profile paths, hardware MAC addresses, and public remote IPs for privacy-safe sharing.
+    /// Masks user names in paths, MAC addresses and public IP addresses (IPv4 and IPv6, both ends).
     pub fn redact_pii(&mut self) {
-        let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
         for p in &mut self.processes {
-            p.exe_path = redact_user_path(&p.exe_path, &user_profile);
+            p.exe_path = redact_user_path(&p.exe_path);
         }
         for (i, iface) in self.interfaces.iter_mut().enumerate() {
-            if !iface.is_loopback && iface.mac != "—" && !iface.mac.is_empty() {
+            if !iface.is_loopback && iface.mac != "—" {
                 iface.mac = format!("00:00:5E:00:53:{:02X}", (i + 1) & 0xFF);
             }
         }
-        for (i, s) in self.sockets.iter_mut().enumerate() {
-            s.exe_path = redact_user_path(&s.exe_path, &user_profile);
-            if s.is_external && is_public_ipv4(&s.remote_addr) {
-                s.remote_addr = format!("198.51.100.{}", ((i * 7 + 11) % 240) + 10);
-            }
+        for s in &mut self.sockets {
+            s.exe_path = redact_user_path(&s.exe_path);
+            s.local_addr = redact_address(&s.local_addr);
+            s.remote_addr = redact_address(&s.remote_addr);
         }
     }
 
     pub fn export_report(&self, out_path: &str) -> std::io::Result<()> {
+        self.export_report_with_activity(out_path, &[], false)
+    }
+
+    pub fn export_report_with_activity(
+        &self,
+        out_path: &str,
+        activity: &[ActivityEvent],
+        activity_csv: bool,
+    ) -> std::io::Result<()> {
         let file = File::create(out_path)?;
         let mut w = BufWriter::new(file);
         let is_json = out_path.to_ascii_lowercase().ends_with(".json");
@@ -247,12 +263,14 @@ impl TelemetrySnapshot {
             writeln!(w, "  \"memory_total_bytes\": {},", self.mem_total_bytes)?;
             writeln!(w, "  \"network_rx_bps\": {:.1},", self.rx_bps)?;
             writeln!(w, "  \"network_tx_bps\": {:.1},", self.tx_bps)?;
+            writeln!(w, "  \"counts\": {{\"listening\": {}, \"established\": {}, \"udp\": {}, \"external\": {}, \"processes\": {}}},",
+                self.count_listening, self.count_established, self.count_udp, self.count_external, self.processes.len())?;
             writeln!(w, "  \"sockets\": [")?;
             for (i, s) in self.sockets.iter().enumerate() {
                 let comma = if i + 1 < self.sockets.len() { "," } else { "" };
                 writeln!(
                     w,
-                    "    {{\"proto\": {}, \"local_addr\": {}, \"local_port\": {}, \"remote_addr\": {}, \"remote_port\": {}, \"state\": {}, \"pid\": {}, \"process\": {}, \"service\": {}}}{}",
+                    "    {{\"proto\": {}, \"local_addr\": {}, \"local_port\": {}, \"remote_addr\": {}, \"remote_port\": {}, \"state\": {}, \"pid\": {}, \"process\": {}, \"path\": {}, \"service\": {}, \"external\": {}}}{}",
                     json_escape(s.proto.label()),
                     json_escape(&s.local_addr),
                     s.local_port,
@@ -261,16 +279,83 @@ impl TelemetrySnapshot {
                     json_escape(s.state.label()),
                     s.pid,
                     json_escape(&s.process_name),
+                    json_escape(&s.exe_path),
                     json_escape(s.service.unwrap_or("")),
+                    s.is_external,
+                    comma
+                )?;
+            }
+            writeln!(w, "  ],")?;
+            writeln!(w, "  \"interfaces\": [")?;
+            for (i, nic) in self.interfaces.iter().enumerate() {
+                let comma = if i + 1 < self.interfaces.len() { "," } else { "" };
+                writeln!(
+                    w,
+                    "    {{\"name\": {}, \"kind\": {}, \"up\": {}, \"speed_bps\": {}, \"mac\": {}, \"rx_bps\": {:.1}, \"tx_bps\": {:.1}, \"total_rx\": {}, \"total_tx\": {}, \"errors\": {}}}{}",
+                    json_escape(&nic.name),
+                    json_escape(nic.kind),
+                    nic.is_up,
+                    nic.speed_bps,
+                    json_escape(&nic.mac),
+                    nic.rx_bps,
+                    nic.tx_bps,
+                    nic.total_rx,
+                    nic.total_tx,
+                    nic.errors,
+                    comma
+                )?;
+            }
+            writeln!(w, "  ],")?;
+            writeln!(w, "  \"activity\": [")?;
+            for (i, ev) in activity.iter().enumerate() {
+                let comma = if i + 1 < activity.len() { "," } else { "" };
+                writeln!(
+                    w,
+                    "    {{\"time\": {}, \"event\": {}, \"proto\": {}, \"local_addr\": {}, \"local_port\": {}, \"remote_addr\": {}, \"remote_port\": {}, \"pid\": {}, \"process\": {}, \"service\": {}, \"external\": {}}}{}",
+                    json_escape(&ev.timestamp),
+                    json_escape(ev.kind.label()),
+                    json_escape(ev.proto.label()),
+                    json_escape(&ev.local_addr),
+                    ev.local_port,
+                    json_escape(&ev.remote_addr),
+                    ev.remote_port,
+                    ev.pid,
+                    json_escape(&ev.process_name),
+                    json_escape(ev.service.unwrap_or("")),
+                    ev.is_external,
                     comma
                 )?;
             }
             writeln!(w, "  ]")?;
             writeln!(w, "}}")?;
-        } else {
+        } else if activity_csv {
             writeln!(
                 w,
-                "Protocol,LocalAddress,LocalPort,RemoteAddress,RemotePort,State,Service,PID,Process,ExecutablePath"
+                "\u{FEFF}Timestamp,Event,Protocol,LocalAddress,LocalPort,RemoteAddress,RemotePort,Service,External,PID,Process,ExecutablePath"
+            )?;
+            for ev in activity {
+                writeln!(
+                    w,
+                    "{},{},{},{},{},{},{},{},{},{},{},{}",
+                    csv_escape(&ev.timestamp),
+                    ev.kind.label(),
+                    ev.proto.label(),
+                    csv_escape(&ev.local_addr),
+                    ev.local_port,
+                    csv_escape(&ev.remote_addr),
+                    ev.remote_port,
+                    csv_escape(ev.service.unwrap_or("")),
+                    ev.is_external,
+                    ev.pid,
+                    csv_escape(&ev.process_name),
+                    csv_escape(&ev.exe_path),
+                )?;
+            }
+        } else {
+            // The BOM makes Excel read accented paths as UTF-8.
+            writeln!(
+                w,
+                "\u{FEFF}Protocol,LocalAddress,LocalPort,RemoteAddress,RemotePort,State,Service,PID,Process,ExecutablePath"
             )?;
             for s in &self.sockets {
                 writeln!(
@@ -300,10 +385,11 @@ pub struct TelemetryCollector {
     prev_sys_idle: u64,
     prev_sys_kernel: u64,
     prev_sys_user: u64,
-    prev_proc_times: HashMap<u32, u64>,
-    prev_if_counters: HashMap<u32, (u32, u32, u64, u64)>, // (last_raw_in, last_raw_out, acc_in, acc_out)
+    /// CPU time per process, keyed by PID and creation time because PIDs are reused.
+    prev_proc_times: HashMap<(u32, u64), u64>,
+    /// Bytes received and sent per interface index.
+    prev_if_counters: HashMap<u32, (u64, u64)>,
     cpu_history: RingHistory<HISTORY_LEN>,
-    mem_history: RingHistory<HISTORY_LEN>,
     rx_history: RingHistory<HISTORY_LEN>,
     tx_history: RingHistory<HISTORY_LEN>,
 }
@@ -319,11 +405,10 @@ impl TelemetryCollector {
             prev_proc_times: HashMap::with_capacity(256),
             prev_if_counters: HashMap::with_capacity(16),
             cpu_history: RingHistory::new(),
-            mem_history: RingHistory::new(),
             rx_history: RingHistory::new(),
             tx_history: RingHistory::new(),
         };
-        // Prime baseline counters so the very first UI tick already computes accurate deltas
+        // Take a baseline so the first sample already has something to compare against
         let (idle, kernel, user) = read_system_times();
         c.prev_sys_idle = idle;
         c.prev_sys_kernel = kernel;
@@ -364,11 +449,7 @@ impl TelemetryCollector {
         let (mut processes, pid_lookup) = collect_processes(sys_total, &mut self.prev_proc_times);
 
         // 4. Sockets (TCP4, TCP6, UDP4, UDP6)
-        let mut sockets = Vec::with_capacity(256);
-        collect_tcp4(&mut sockets, &pid_lookup);
-        collect_tcp6(&mut sockets, &pid_lookup);
-        collect_udp4(&mut sockets, &pid_lookup);
-        collect_udp6(&mut sockets, &pid_lookup);
+        let mut sockets = collect_sockets(&pid_lookup);
 
         // Count sockets per PID & summary counters
         let mut pid_sock_counts: HashMap<u32, (u32, u32)> = HashMap::with_capacity(64);
@@ -403,7 +484,7 @@ impl TelemetryCollector {
             }
         }
 
-        // Default process sort: descending by memory
+        // Busiest first
         processes.sort_unstable_by(|a, b| {
             b.cpu_pct
                 .partial_cmp(&a.cpu_pct)
@@ -420,12 +501,10 @@ impl TelemetryCollector {
         });
 
         // 5. Network Interfaces & aggregate RX/TX rates
-        let (interfaces, rx_bps, tx_bps) =
-            collect_interfaces(dt_secs, &mut self.prev_if_counters);
+        let (interfaces, rx_bps, tx_bps) = collect_interfaces(dt_secs, &mut self.prev_if_counters);
 
         // 6. Update rolling history ring buffers
         self.cpu_history.push(cpu_pct);
-        self.mem_history.push(mem_pct);
         self.rx_history.push(rx_bps as f32);
         self.tx_history.push(tx_bps as f32);
 
@@ -449,7 +528,6 @@ impl TelemetryCollector {
             count_udp,
             count_external,
             cpu_history: self.cpu_history.clone(),
-            mem_history: self.mem_history.clone(),
             rx_history: self.rx_history.clone(),
             tx_history: self.tx_history.clone(),
         }
@@ -504,11 +582,11 @@ fn read_memory_status() -> (u64, u64, f32) {
 
 fn collect_processes(
     sys_total_delta: u64,
-    prev_proc_times: &mut HashMap<u32, u64>,
+    prev_proc_times: &mut HashMap<(u32, u64), u64>,
 ) -> (Vec<ProcessEntry>, HashMap<u32, (String, String)>) {
     let mut list = Vec::with_capacity(200);
     let mut lookup: HashMap<u32, (String, String)> = HashMap::with_capacity(200);
-    let mut next_times: HashMap<u32, u64> = HashMap::with_capacity(200);
+    let mut next_times = HashMap::with_capacity(200);
 
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE || snap.is_null() {
@@ -539,6 +617,7 @@ fn collect_processes(
                 let mut mem_bytes = 0u64;
                 let mut cpu_pct = 0.0f32;
                 let mut exe_path = String::new();
+                let mut start_time = 0u64;
 
                 if pid > 4 {
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -557,14 +636,15 @@ fn collect_processes(
                         let mut ut = FILETIME::default();
                         if GetProcessTimes(h, &mut ct, &mut et, &mut kt, &mut ut) != 0 {
                             let total_t = kt.as_u64().saturating_add(ut.as_u64());
-                            if let Some(&prev_t) = prev_proc_times.get(&pid) {
+                            start_time = ct.as_u64();
+                            if let Some(&prev_t) = prev_proc_times.get(&(pid, start_time)) {
                                 if sys_total_delta > 0 && total_t >= prev_t {
                                     let dt = total_t - prev_t;
                                     cpu_pct = ((dt as f64 / sys_total_delta as f64) * 100.0)
                                         .clamp(0.0, 100.0) as f32;
                                 }
                             }
-                            next_times.insert(pid, total_t);
+                            next_times.insert((pid, start_time), total_t);
                         }
 
                         let mut plen = path_buf.len() as u32;
@@ -582,6 +662,7 @@ fn collect_processes(
                 if pid > 0 {
                     list.push(ProcessEntry {
                         pid,
+                        start_time,
                         name,
                         exe_path,
                         cpu_pct,
@@ -604,15 +685,11 @@ fn collect_processes(
     (list, lookup)
 }
 
-fn is_external_ipv4(net_addr: u32) -> bool {
-    let b = net_addr.to_ne_bytes();
-    // 0.0.0.0 or 127.x.x.x are local/unspecified
-    !(net_addr == 0 || b[0] == 127)
-}
-
-fn is_external_ipv6(bytes: &[u8; 16]) -> bool {
-    let ip = std::net::Ipv6Addr::from(*bytes);
-    !ip.is_unspecified() && !ip.is_loopback()
+/// True when the other end is a different machine (LAN or internet).
+fn is_remote_host(local: IpAddr, remote: IpAddr) -> bool {
+    // IPv4 connections on dual-stack sockets show up as ::ffff:a.b.c.d
+    let (local, remote) = (local.to_canonical(), remote.to_canonical());
+    !remote.is_unspecified() && !remote.is_loopback() && remote != local
 }
 
 fn lookup_proc(map: &HashMap<u32, (String, String)>, pid: u32) -> (String, String) {
@@ -627,341 +704,232 @@ fn lookup_proc(map: &HashMap<u32, (String, String)>, pid: u32) -> (String, Strin
     }
 }
 
-fn collect_tcp4(out: &mut Vec<SocketEntry>, pid_map: &HashMap<u32, (String, String)>) {
+/// Calls an IP Helper table function until the buffer is large enough, and returns its rows.
+///
+/// The table can grow between asking for its size and reading it, so one attempt is not enough.
+fn read_table<Row: Copy>(fetch: impl Fn(*mut std::ffi::c_void, *mut u32) -> u32) -> Vec<Row> {
+    const HEADER: usize = 4; // row count
+    let row_size = std::mem::size_of::<Row>();
     let mut size = 0u32;
-    unsafe {
-        GetExtendedTcpTable(null_mut(), &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0);
-        if size < 4 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 512];
+    fetch(null_mut(), &mut size);
+    for _ in 0..5 {
+        let mut buf = vec![0u8; size as usize + HEADER + 16 * row_size];
         size = buf.len() as u32;
-        if GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-            0,
-            AF_INET,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        ) != NO_ERROR
-        {
-            return;
+        match fetch(buf.as_mut_ptr().cast(), &mut size) {
+            NO_ERROR => {
+                let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+                return buf[HEADER..]
+                    .chunks_exact(row_size)
+                    .take(count)
+                    // The rows are plain integers, so any bit pattern is valid.
+                    .map(|row| unsafe { std::ptr::read_unaligned(row.as_ptr().cast()) })
+                    .collect();
+            }
+            ERROR_INSUFFICIENT_BUFFER => continue,
+            _ => break,
         }
-        let count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
-        let row_sz = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
-        let max_rows = (buf.len().saturating_sub(4)) / row_sz;
-        for i in 0..count.min(max_rows) {
-            let row = std::ptr::read_unaligned(
-                buf.as_ptr().add(4 + i * row_sz) as *const MIB_TCPROW_OWNER_PID,
-            );
-            let state = SocketState::from_mib_tcp_state(row.dwState);
-            let lport = mib_port_to_u16(row.dwLocalPort);
-            let rport = if state == SocketState::Listen {
-                0
-            } else {
-                mib_port_to_u16(row.dwRemotePort)
-            };
-            let (pname, ppath) = lookup_proc(pid_map, row.dwOwningPid);
-            let service = well_known_service(lport).or_else(|| {
-                if rport > 0 {
-                    well_known_service(rport)
-                } else {
-                    None
-                }
-            });
-            out.push(SocketEntry {
-                proto: Protocol::Tcp4,
-                local_addr: format_ipv4(row.dwLocalAddr),
-                local_port: lport,
-                remote_addr: if state == SocketState::Listen {
-                    String::from("*")
-                } else {
-                    format_ipv4(row.dwRemoteAddr)
-                },
-                remote_port: rport,
-                state,
-                pid: row.dwOwningPid,
-                process_name: pname,
-                exe_path: ppath,
-                service,
-                is_external: state != SocketState::Listen && is_external_ipv4(row.dwRemoteAddr),
-            });
-        }
+    }
+    Vec::new()
+}
+
+fn read_tcp_table<Row: Copy>(family: u32) -> Vec<Row> {
+    read_table(|buf, size| unsafe {
+        GetExtendedTcpTable(buf, size, 0, family, TCP_TABLE_OWNER_PID_ALL, 0)
+    })
+}
+
+fn read_udp_table<Row: Copy>(family: u32) -> Vec<Row> {
+    read_table(|buf, size| unsafe {
+        GetExtendedUdpTable(buf, size, 0, family, UDP_TABLE_OWNER_PID, 0)
+    })
+}
+
+type ProcessNames = HashMap<u32, (String, String)>;
+
+fn tcp_entry(
+    proto: Protocol,
+    state: u32,
+    (local, local_port): (IpAddr, u32),
+    (remote, remote_port): (IpAddr, u32),
+    pid: u32,
+    names: &ProcessNames,
+) -> SocketEntry {
+    let state = SocketState::from_mib_tcp_state(state);
+    let listening = state == SocketState::Listen;
+    let local_port = mib_port_to_u16(local_port);
+    let remote_port = if listening { 0 } else { mib_port_to_u16(remote_port) };
+    let (process_name, exe_path) = lookup_proc(names, pid);
+    SocketEntry {
+        proto,
+        local_addr: local.to_string(),
+        local_port,
+        remote_addr: if listening { String::from("*") } else { remote.to_string() },
+        remote_port,
+        state,
+        pid,
+        process_name,
+        exe_path,
+        service: well_known_service(local_port).or_else(|| well_known_service(remote_port)),
+        is_external: !listening && is_remote_host(local, remote),
     }
 }
 
-fn collect_tcp6(out: &mut Vec<SocketEntry>, pid_map: &HashMap<u32, (String, String)>) {
-    let mut size = 0u32;
-    unsafe {
-        GetExtendedTcpTable(null_mut(), &mut size, 0, AF_INET6, TCP_TABLE_OWNER_PID_ALL, 0);
-        if size < 4 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 512];
-        size = buf.len() as u32;
-        if GetExtendedTcpTable(
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-            0,
-            AF_INET6,
-            TCP_TABLE_OWNER_PID_ALL,
-            0,
-        ) != NO_ERROR
-        {
-            return;
-        }
-        let count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
-        let row_sz = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
-        let max_rows = (buf.len().saturating_sub(4)) / row_sz;
-        for i in 0..count.min(max_rows) {
-            let row = std::ptr::read_unaligned(
-                buf.as_ptr().add(4 + i * row_sz) as *const MIB_TCP6ROW_OWNER_PID,
-            );
-            let state = SocketState::from_mib_tcp_state(row.dwState);
-            let lport = mib_port_to_u16(row.dwLocalPort);
-            let rport = if state == SocketState::Listen {
-                0
-            } else {
-                mib_port_to_u16(row.dwRemotePort)
-            };
-            let (pname, ppath) = lookup_proc(pid_map, row.dwOwningPid);
-            let service = well_known_service(lport).or_else(|| {
-                if rport > 0 {
-                    well_known_service(rport)
-                } else {
-                    None
-                }
-            });
-            out.push(SocketEntry {
-                proto: Protocol::Tcp6,
-                local_addr: format_ipv6(&row.ucLocalAddr),
-                local_port: lport,
-                remote_addr: if state == SocketState::Listen {
-                    String::from("*")
-                } else {
-                    format_ipv6(&row.ucRemoteAddr)
-                },
-                remote_port: rport,
-                state,
-                pid: row.dwOwningPid,
-                process_name: pname,
-                exe_path: ppath,
-                service,
-                is_external: state != SocketState::Listen && is_external_ipv6(&row.ucRemoteAddr),
-            });
-        }
+fn udp_entry(proto: Protocol, local: IpAddr, port: u32, pid: u32, names: &ProcessNames) -> SocketEntry {
+    let local_port = mib_port_to_u16(port);
+    let (process_name, exe_path) = lookup_proc(names, pid);
+    SocketEntry {
+        proto,
+        local_addr: local.to_string(),
+        local_port,
+        remote_addr: String::from("*"),
+        remote_port: 0,
+        state: SocketState::UdpBound,
+        pid,
+        process_name,
+        exe_path,
+        service: well_known_service(local_port),
+        is_external: false,
     }
 }
 
-fn collect_udp4(out: &mut Vec<SocketEntry>, pid_map: &HashMap<u32, (String, String)>) {
-    let mut size = 0u32;
-    unsafe {
-        GetExtendedUdpTable(null_mut(), &mut size, 0, AF_INET, UDP_TABLE_OWNER_PID, 0);
-        if size < 4 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 256];
-        size = buf.len() as u32;
-        if GetExtendedUdpTable(
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-            0,
-            AF_INET,
-            UDP_TABLE_OWNER_PID,
-            0,
-        ) != NO_ERROR
-        {
-            return;
-        }
-        let count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
-        let row_sz = std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
-        let max_rows = (buf.len().saturating_sub(4)) / row_sz;
-        for i in 0..count.min(max_rows) {
-            let row = std::ptr::read_unaligned(
-                buf.as_ptr().add(4 + i * row_sz) as *const MIB_UDPROW_OWNER_PID,
-            );
-            let lport = mib_port_to_u16(row.dwLocalPort);
-            let (pname, ppath) = lookup_proc(pid_map, row.dwOwningPid);
-            out.push(SocketEntry {
-                proto: Protocol::Udp4,
-                local_addr: format_ipv4(row.dwLocalAddr),
-                local_port: lport,
-                remote_addr: String::from("*"),
-                remote_port: 0,
-                state: SocketState::UdpBound,
-                pid: row.dwOwningPid,
-                process_name: pname,
-                exe_path: ppath,
-                service: well_known_service(lport),
-                is_external: false,
-            });
-        }
-    }
+fn collect_sockets(names: &ProcessNames) -> Vec<SocketEntry> {
+    let v4 = |net_order: u32| IpAddr::V4(Ipv4Addr::from(net_order.to_ne_bytes()));
+    let v6 = |bytes: [u8; 16]| IpAddr::V6(Ipv6Addr::from(bytes));
+
+    let mut out = Vec::with_capacity(256);
+    out.extend(read_tcp_table::<MIB_TCPROW_OWNER_PID>(AF_INET).into_iter().map(|r| {
+        tcp_entry(
+            Protocol::Tcp4,
+            r.dwState,
+            (v4(r.dwLocalAddr), r.dwLocalPort),
+            (v4(r.dwRemoteAddr), r.dwRemotePort),
+            r.dwOwningPid,
+            names,
+        )
+    }));
+    out.extend(read_tcp_table::<MIB_TCP6ROW_OWNER_PID>(AF_INET6).into_iter().map(|r| {
+        tcp_entry(
+            Protocol::Tcp6,
+            r.dwState,
+            (v6(r.ucLocalAddr), r.dwLocalPort),
+            (v6(r.ucRemoteAddr), r.dwRemotePort),
+            r.dwOwningPid,
+            names,
+        )
+    }));
+    out.extend(
+        read_udp_table::<MIB_UDPROW_OWNER_PID>(AF_INET)
+            .into_iter()
+            .map(|r| udp_entry(Protocol::Udp4, v4(r.dwLocalAddr), r.dwLocalPort, r.dwOwningPid, names)),
+    );
+    out.extend(
+        read_udp_table::<MIB_UDP6ROW_OWNER_PID>(AF_INET6)
+            .into_iter()
+            .map(|r| udp_entry(Protocol::Udp6, v6(r.ucLocalAddr), r.dwLocalPort, r.dwOwningPid, names)),
+    );
+    out
 }
 
-fn collect_udp6(out: &mut Vec<SocketEntry>, pid_map: &HashMap<u32, (String, String)>) {
-    let mut size = 0u32;
-    unsafe {
-        GetExtendedUdpTable(null_mut(), &mut size, 0, AF_INET6, UDP_TABLE_OWNER_PID, 0);
-        if size < 4 {
-            return;
-        }
-        let mut buf = vec![0u8; size as usize + 256];
-        size = buf.len() as u32;
-        if GetExtendedUdpTable(
-            buf.as_mut_ptr() as *mut _,
-            &mut size,
-            0,
-            AF_INET6,
-            UDP_TABLE_OWNER_PID,
-            0,
-        ) != NO_ERROR
-        {
-            return;
-        }
-        let count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
-        let row_sz = std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
-        let max_rows = (buf.len().saturating_sub(4)) / row_sz;
-        for i in 0..count.min(max_rows) {
-            let row = std::ptr::read_unaligned(
-                buf.as_ptr().add(4 + i * row_sz) as *const MIB_UDP6ROW_OWNER_PID,
-            );
-            let lport = mib_port_to_u16(row.dwLocalPort);
-            let (pname, ppath) = lookup_proc(pid_map, row.dwOwningPid);
-            out.push(SocketEntry {
-                proto: Protocol::Udp6,
-                local_addr: format_ipv6(&row.ucLocalAddr),
-                local_port: lport,
-                remote_addr: String::from("*"),
-                remote_port: 0,
-                state: SocketState::UdpBound,
-                pid: row.dwOwningPid,
-                process_name: pname,
-                exe_path: ppath,
-                service: well_known_service(lport),
-                is_external: false,
-            });
-        }
-    }
+fn utf16_field(field: &[u16]) -> String {
+    let end = field.iter().position(|&c| c == 0).unwrap_or(field.len());
+    String::from_utf16_lossy(&field[..end]).trim().to_string()
 }
 
 fn collect_interfaces(
     dt_secs: f64,
-    prev_map: &mut HashMap<u32, (u32, u32, u64, u64)>,
+    prev_counters: &mut HashMap<u32, (u64, u64)>,
 ) -> (Vec<InterfaceEntry>, f64, f64) {
-    let mut list = Vec::new();
-    let mut total_rx_bps = 0.0f64;
-    let mut total_tx_bps = 0.0f64;
+    // InterfaceAndOperStatusFlags bits
+    const HARDWARE: u8 = 1;
+    const FILTER: u8 = 2;
+    const IF_TYPE_LOOPBACK: u32 = 24;
+    const OPER_STATUS_UP: u32 = 1;
 
-    let mut size = 0u32;
-    unsafe {
-        let rc = GetIfTable(null_mut(), &mut size, 1);
-        if (rc != ERROR_INSUFFICIENT_BUFFER && rc != NO_ERROR) || size < 4 {
-            return (list, 0.0, 0.0);
-        }
-        let mut buf = vec![0u8; size as usize + 1024];
-        size = buf.len() as u32;
-        if GetIfTable(buf.as_mut_ptr() as *mut _, &mut size, 1) != NO_ERROR {
-            return (list, 0.0, 0.0);
-        }
-        let count = std::ptr::read_unaligned(buf.as_ptr() as *const u32) as usize;
-        let row_sz = std::mem::size_of::<MIB_IFROW>();
-        let max_rows = (buf.len().saturating_sub(4)) / row_sz;
-
-        for i in 0..count.min(max_rows) {
-            let row =
-                std::ptr::read_unaligned(buf.as_ptr().add(4 + i * row_sz) as *const MIB_IFROW);
-            let dlen = (row.dwDescrLen as usize).min(row.bDescr.len());
-            let raw_desc = String::from_utf8_lossy(&row.bDescr[..dlen])
-                .trim_end_matches('\0')
-                .trim()
-                .to_string();
-            if raw_desc.is_empty() {
-                continue;
-            }
-            // Skip noisy Windows filter miniports that have zero traffic and are not Ethernet/Wi-Fi/Loopback
-            let is_loopback = row.dwType == 24;
-            let is_up = row.dwOperStatus == 5 || row.dwOperStatus == 4;
-            let raw_in = row.dwInOctets;
-            let raw_out = row.dwOutOctets;
-
-            if !is_up && raw_in == 0 && raw_out == 0 && !is_loopback {
-                continue;
-            }
-            // Filter out WFP / QoS lightweight filter sub-layers that mirror the physical NIC
-            let low = raw_desc.to_ascii_lowercase();
-            if low.contains("wfp")
-                || low.contains("qos packet scheduler")
-                || low.contains("native wifi filter")
-                || low.contains("lightweight filter")
-                || low.contains("mac layer")
-            {
-                continue;
-            }
-
-            let kind = match row.dwType {
-                6 => "Ethernet",
-                71 => "Wi-Fi",
-                24 => "Loopback",
-                131 => "Tunnel",
-                _ => "Virtual",
-            };
-
-            let (rx_bps, tx_bps, acc_in, acc_out) =
-                if let Some(&(p_in, p_out, prev_acc_in, prev_acc_out)) = prev_map.get(&row.dwIndex) {
-                    let din = raw_in.wrapping_sub(p_in) as u64;
-                    let dout = raw_out.wrapping_sub(p_out) as u64;
-                    let new_in = prev_acc_in.saturating_add(din);
-                    let new_out = prev_acc_out.saturating_add(dout);
-                    prev_map.insert(row.dwIndex, (raw_in, raw_out, new_in, new_out));
-                    (din as f64 / dt_secs, dout as f64 / dt_secs, new_in, new_out)
-                } else {
-                    let init_in = raw_in as u64;
-                    let init_out = raw_out as u64;
-                    prev_map.insert(row.dwIndex, (raw_in, raw_out, init_in, init_out));
-                    (0.0, 0.0, init_in, init_out)
-                };
-
-            if !is_loopback && is_up {
-                total_rx_bps += rx_bps;
-                total_tx_bps += tx_bps;
-            }
-
-            let mac_len = (row.dwPhysAddrLen as usize).min(row.bPhysAddr.len());
-            let mac = format_mac(&row.bPhysAddr[..mac_len]);
-
-            list.push(InterfaceEntry {
-                index: row.dwIndex,
-                name: raw_desc,
-                kind,
-                is_loopback,
-                is_up,
-                speed_bps: row.dwSpeed as u64,
-                mac,
-                rx_bps,
-                tx_bps,
-                total_rx: acc_in,
-                total_tx: acc_out,
-                errors: (row.dwInErrors as u64)
-                    .saturating_add(row.dwOutErrors as u64)
-                    .saturating_add(row.dwInDiscards as u64)
-                    .saturating_add(row.dwOutDiscards as u64),
-            });
-        }
+    let mut table = null_mut();
+    if unsafe { GetIfTable2(&mut table) } != NO_ERROR || table.is_null() {
+        return (Vec::new(), 0.0, 0.0);
     }
 
-    // Sort active physical adapters first, then by traffic
-    list.sort_unstable_by(|a, b| {
-        a.is_loopback
-            .cmp(&b.is_loopback)
-            .then_with(|| b.is_up.cmp(&a.is_up))
-            .then_with(|| (b.total_rx + b.total_tx).cmp(&(a.total_rx + a.total_tx)))
-    });
+    let mut list = Vec::new();
+    let mut counters = HashMap::with_capacity(prev_counters.len());
+    let mut hardware = (0usize, 0.0f64, 0.0f64);
+    let mut others = (0.0f64, 0.0f64);
 
-    (list, total_rx_bps, total_tx_bps)
+    let rows = unsafe {
+        let first = std::ptr::addr_of!((*table).Table).cast();
+        std::slice::from_raw_parts::<crate::win32::MIB_IF_ROW2>(first, (*table).NumEntries as usize)
+    };
+    for row in rows {
+        let flags = row.InterfaceAndOperStatusFlags;
+        if flags & FILTER != 0 {
+            // Filter drivers repeat the traffic of the adapter below them
+            continue;
+        }
+        let is_hardware = flags & HARDWARE != 0;
+        let is_loopback = row.Type == IF_TYPE_LOOPBACK;
+        let is_up = row.OperStatus == OPER_STATUS_UP;
+        let idle = row.InOctets == 0 && row.OutOctets == 0;
+        if idle && !is_loopback && !(is_up && is_hardware) {
+            continue;
+        }
+
+        let current = (row.InOctets, row.OutOctets);
+        let (rx_bps, tx_bps) = match prev_counters.get(&row.InterfaceIndex) {
+            Some(&(rx, tx)) => (
+                current.0.saturating_sub(rx) as f64 / dt_secs,
+                current.1.saturating_sub(tx) as f64 / dt_secs,
+            ),
+            None => (0.0, 0.0),
+        };
+        counters.insert(row.InterfaceIndex, current);
+
+        if is_up && is_hardware {
+            hardware = (hardware.0 + 1, hardware.1 + rx_bps, hardware.2 + tx_bps);
+        } else if is_up && !is_loopback {
+            others = (others.0 + rx_bps, others.1 + tx_bps);
+        }
+
+        let alias = utf16_field(&row.Alias);
+        let description = utf16_field(&row.Description);
+        let mac_len = (row.PhysicalAddressLength as usize).min(row.PhysicalAddress.len());
+        list.push(InterfaceEntry {
+            name: match (alias.is_empty(), description.is_empty()) {
+                (false, false) if alias != description => format!("{} ({})", alias, description),
+                (true, _) => description,
+                _ => alias,
+            },
+            kind: match row.Type {
+                6 => "Ethernet",
+                71 => "Wi-Fi",
+                IF_TYPE_LOOPBACK => "Loopback",
+                131 => "Tunnel",
+                _ => "Virtual",
+            },
+            is_loopback,
+            is_up,
+            // Unknown speeds are reported as all ones
+            speed_bps: Some(row.ReceiveLinkSpeed).filter(|&bps| bps != u64::MAX).unwrap_or(0),
+            mac: format_mac(&row.PhysicalAddress[..mac_len]),
+            rx_bps,
+            tx_bps,
+            total_rx: row.InOctets,
+            total_tx: row.OutOctets,
+            errors: row.InErrors + row.OutErrors + row.InDiscards + row.OutDiscards,
+        });
+    }
+    unsafe {
+        FreeMibTable(table.cast());
+    }
+    *prev_counters = counters;
+
+    list.sort_by_key(|i| (i.is_loopback, !i.is_up, std::cmp::Reverse(i.total_rx + i.total_tx)));
+
+    // VPN and virtual-switch traffic also crosses a physical adapter; count it once.
+    let (rx, tx) = if hardware.0 > 0 { (hardware.1, hardware.2) } else { others };
+    (list, rx, tx)
 }
 
-/// Asynchronous background telemetry poller posting `WM_APP_TELEMETRY` to the UI window.
+/// Samples on a background thread and posts `WM_APP_TELEMETRY` to the window after each sample.
 pub struct TelemetryHandle {
     pub latest: Arc<Mutex<Option<Arc<TelemetrySnapshot>>>>,
     pub interval_ms: Arc<AtomicU64>,
@@ -1010,8 +978,10 @@ impl TelemetryHandle {
             while !s_bg.load(Ordering::Relaxed) {
                 let target_ms = i_bg.load(Ordering::Relaxed).clamp(250, 5000);
                 let mut waited = 0u64;
+                let mut forced = false;
                 while waited < target_ms {
-                    if s_bg.load(Ordering::Relaxed) || f_bg.swap(false, Ordering::AcqRel) {
+                    forced = f_bg.swap(false, Ordering::AcqRel);
+                    if forced || s_bg.load(Ordering::Relaxed) {
                         break;
                     }
                     thread::sleep(Duration::from_millis(50));
@@ -1020,7 +990,7 @@ impl TelemetryHandle {
                 if s_bg.load(Ordering::Relaxed) {
                     break;
                 }
-                if p_bg.load(Ordering::Relaxed) {
+                if p_bg.load(Ordering::Relaxed) && !forced {
                     continue;
                 }
                 let snap = Arc::new(collector.collect());
@@ -1053,30 +1023,83 @@ impl Drop for TelemetryHandle {
     }
 }
 
-fn redact_user_path(path: &str, user_profile: &str) -> String {
-    if !user_profile.is_empty() {
-        let lp = path.to_ascii_lowercase();
-        let lu = user_profile.to_ascii_lowercase();
-        if let Some(pos) = lp.find(&lu) {
-            return format!(
-                "{}C:\\Users\\analyst{}",
-                &path[..pos],
-                &path[pos + user_profile.len()..]
-            );
-        }
+/// Replaces the user name in any `...\Users\<name>\...` path, whoever the user is.
+fn redact_user_path(path: &str) -> String {
+    const MARKER: &str = r"\users\";
+    let Some(start) = path.to_ascii_lowercase().find(MARKER).map(|i| i + MARKER.len()) else {
+        return path.to_string();
+    };
+    let end = path[start..].find('\\').map_or(path.len(), |i| start + i);
+    if ["public", "default"].iter().any(|n| path[start..end].eq_ignore_ascii_case(n)) {
+        return path.to_string();
     }
-    path.to_string()
+    format!("{}user{}", &path[..start], &path[end..])
 }
 
-fn is_public_ipv4(ip: &str) -> bool {
-    let Ok(v4) = ip.parse::<std::net::Ipv4Addr>() else {
-        return false;
+/// Swaps a public address for one from the ranges reserved for documentation (RFC 5737, RFC 3849).
+/// The same address always maps to the same replacement, so connections can still be told apart.
+fn redact_address(addr: &str) -> String {
+    let Ok(ip) = addr.parse::<IpAddr>() else {
+        return addr.to_string();
     };
-    let o = v4.octets();
-    !(o[0] == 0
-        || o[0] == 10
-        || o[0] == 127
-        || (o[0] == 172 && (16..=31).contains(&o[1]))
-        || (o[0] == 192 && o[1] == 168)
-        || (o[0] == 169 && o[1] == 254))
+    if !is_public_ip(ip) {
+        return addr.to_string();
+    }
+    let hash = addr.bytes().fold(0x811C_9DC5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    match ip.to_canonical() {
+        IpAddr::V4(_) => format!("198.51.100.{}", hash % 254 + 1),
+        IpAddr::V6(_) => format!("2001:db8::{:x}", hash % 0xFFFF + 1),
+    }
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.octets()[0] == 0)
+        }
+        // Global unicast is 2000::/3; everything else is local, multicast or reserved
+        IpAddr::V6(v6) => v6.segments()[0] & 0xE000 == 0x2000,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn remote_hosts_exclude_this_machine() {
+        assert!(is_remote_host(ip("192.168.1.5"), ip("192.168.1.9")));
+        assert!(is_remote_host(ip("::ffff:10.0.0.4"), ip("::ffff:8.8.8.8")));
+        assert!(!is_remote_host(ip("::ffff:127.0.0.1"), ip("::ffff:127.0.0.1")));
+        assert!(!is_remote_host(ip("10.0.0.4"), ip("10.0.0.4")));
+        assert!(!is_remote_host(ip("0.0.0.0"), ip("0.0.0.0")));
+    }
+
+    #[test]
+    fn redaction_covers_both_ip_families() {
+        assert!(redact_address("8.8.8.8").starts_with("198.51.100."));
+        assert!(redact_address("2a00:1450:4007::200e").starts_with("2001:db8::"));
+        assert!(redact_address("::ffff:8.8.8.8").starts_with("198.51.100."));
+        assert_eq!(redact_address("8.8.8.8"), redact_address("8.8.8.8"));
+        for local in ["*", "0.0.0.0", "127.0.0.1", "10.0.0.4", "::", "::1", "fe80::1"] {
+            assert_eq!(redact_address(local), local);
+        }
+    }
+
+    #[test]
+    fn redaction_masks_any_user_name() {
+        assert_eq!(redact_user_path(r"C:\Users\Nadia\app\x.exe"), r"C:\Users\user\app\x.exe");
+        assert_eq!(redact_user_path(r"D:\USERS\Élodie"), r"D:\USERS\user");
+        assert_eq!(redact_user_path(r"C:\Users\Public\x.exe"), r"C:\Users\Public\x.exe");
+        assert_eq!(redact_user_path(r"C:\Windows\x.exe"), r"C:\Windows\x.exe");
+    }
 }

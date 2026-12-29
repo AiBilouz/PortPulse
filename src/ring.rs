@@ -1,5 +1,4 @@
-/// Fixed-capacity zero-allocation rolling time-series ring buffer.
-
+/// The last `N` samples of a value.
 #[derive(Clone, Debug)]
 pub struct RingHistory<const N: usize> {
     buf: [f32; N],
@@ -25,26 +24,9 @@ impl<const N: usize> RingHistory<N> {
         }
     }
 
-    #[inline]
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[allow(dead_code)]
-    pub fn latest(&self) -> f32 {
-        if self.len == 0 {
-            0.0
-        } else {
-            let idx = (self.head + N - 1) % N;
-            self.buf[idx]
-        }
     }
 
     pub fn max_val(&self) -> f32 {
@@ -56,18 +38,6 @@ impl<const N: usize> RingHistory<N> {
             }
         }
         m
-    }
-
-    #[allow(dead_code)]
-    pub fn avg_val(&self) -> f32 {
-        if self.len == 0 {
-            return 0.0;
-        }
-        let mut sum = 0.0f64;
-        for i in 0..self.len {
-            sum += self.get(i) as f64;
-        }
-        (sum / self.len as f64) as f32
     }
 
     /// Returns the `i`-th oldest sample (`0` is oldest, `len - 1` is newest).

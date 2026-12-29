@@ -10,7 +10,7 @@ use crate::win32::{
     GdipCreateFontFamilyFromName, GdipCreateFromHDC, GdipCreateLineBrushFromRect, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipCreateStringFormat, GdipDeleteBrush, GdipDeleteFont,
     GdipDeleteFontFamily, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-    GdipDeleteStringFormat, GdipDrawArc, GdipDrawEllipse, GdipDrawLine, GdipDrawLines,
+    GdipDeleteStringFormat, GdipDrawEllipse, GdipDrawLine, GdipDrawLines,
     GdipDrawPath, GdipDrawRectangle, GdipDrawString, GdipFillEllipse, GdipFillPath,
     GdipFillRectangle, GdipGraphicsClear, GdipMeasureString, GdipResetClip, GdipSetClipRect,
     GdipSetPenDashStyle, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap,
@@ -424,38 +424,6 @@ impl Canvas {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn fill_round_gradient_v(&self, r: RectF, radius: f32, top_argb: u32, bot_argb: u32) {
-        if r.width <= 0.0 || r.height <= 0.0 {
-            return;
-        }
-        let rad = radius.min(r.width * 0.5).min(r.height * 0.5);
-        if rad < 0.8 || r.width < 2.0 || r.height < 2.0 {
-            self.fill_rect(r, top_argb);
-            return;
-        }
-        if let Some(path) = build_round_rect_path(r, rad) {
-            unsafe {
-                let mut brush = null_mut();
-                let rc = GdipCreateLineBrushFromRect(
-                    &r,
-                    top_argb,
-                    bot_argb,
-                    LINEAR_GRADIENT_VERTICAL,
-                    WRAP_MODE_TILE_FLIP_XY,
-                    &mut brush,
-                );
-                if rc == 0 && !brush.is_null() {
-                    GdipFillPath(self.g, brush, path);
-                    GdipDeleteBrush(brush);
-                } else {
-                    self.fill_round_rect(r, radius, top_argb);
-                }
-                GdipDeletePath(path);
-            }
-        }
-    }
-
     pub fn stroke_round_rect(&self, r: RectF, radius: f32, argb: u32, width: f32) {
         if r.width <= 0.0 || r.height <= 0.0 {
             return;
@@ -515,37 +483,6 @@ impl Canvas {
             if GdipCreatePen1(argb, width, UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
                 GdipSetPenDashStyle(pen, DASH_STYLE_DOT);
                 GdipDrawLine(self.g, pen, x1, y1, x2, y2);
-                GdipDeletePen(pen);
-            }
-        }
-    }
-
-    /// Renders a sleek anti-aliased circular arc progress ring gauge.
-    pub fn draw_ring_gauge(
-        &self,
-        cx: f32,
-        cy: f32,
-        radius: f32,
-        thickness: f32,
-        pct_0_100: f32,
-        track_col: u32,
-        arc_col: u32,
-    ) {
-        let d = radius * 2.0;
-        let x = cx - radius;
-        let y = cy - radius;
-        self.stroke_circle(cx, cy, radius, track_col, thickness);
-
-        let sweep = (pct_0_100.clamp(0.0, 100.0) / 100.0) * 360.0;
-        if sweep < 0.8 {
-            return;
-        }
-        unsafe {
-            let mut pen = null_mut();
-            if GdipCreatePen1(arc_col, thickness, UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
-                GdipSetPenStartCap(pen, LINE_CAP_ROUND);
-                GdipSetPenEndCap(pen, LINE_CAP_ROUND);
-                GdipDrawArc(self.g, pen, x, y, d, d, -90.0, sweep);
                 GdipDeletePen(pen);
             }
         }
@@ -672,7 +609,7 @@ impl Canvas {
         bbox.width
     }
 
-    // ---------- Crisp anti-aliased vector UI icons ----------
+    // ---------- Icons ----------
 
     pub fn draw_pulse_logo(&self, x: f32, y: f32, size: f32) {
         // Matte graphite hardware emblem with single Signal Amber waveform trace

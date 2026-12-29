@@ -207,7 +207,7 @@ fn sample_pulse_icon(u: f32, v: f32) -> [f32; 4] {
     let mut g = 0.065 + radial * 0.085;
     let mut b = 0.085 + radial * 0.070;
 
-    // Subtle crisp outer rim
+    // Outer rim
     if d_bg > -0.028 {
         r += 0.08;
         g += 0.28;
@@ -223,7 +223,7 @@ fn sample_pulse_icon(u: f32, v: f32) -> [f32; 4] {
         b += 0.26 * k;
     }
 
-    // Crisp EKG / network pulse waveform across the center
+    // Pulse waveform across the center
     let pts: [(f32, f32); 7] = [
         (0.14, 0.53),
         (0.30, 0.53),

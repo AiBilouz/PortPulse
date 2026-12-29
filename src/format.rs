@@ -1,4 +1,4 @@
-/// Formatting utilities for network rates, memory sizes, IP addresses, service ports, and exports.
+//! Formatting for rates, sizes, addresses and exports, plus the well-known port table.
 
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -55,10 +55,6 @@ pub fn format_link_speed(bits_per_sec: u64) -> String {
     if bits_per_sec == 0 {
         return String::from("—");
     }
-    // 32-bit MIB_IFROW.dwSpeed saturates at u32::MAX (4,294,967,295 bps) on 10+ Gbps NICs
-    if bits_per_sec >= u32::MAX as u64 {
-        return String::from("10+ Gbps");
-    }
     if bits_per_sec >= 1_000_000_000 {
         let g = bits_per_sec as f64 / 1_000_000_000.0;
         if (g - g.round()).abs() < 0.05 {
@@ -90,18 +86,6 @@ pub fn format_count(n: u64) -> String {
         out.push(ch as char);
     }
     out
-}
-
-/// Converts a network-byte-order `u32` IPv4 address into dotted-quad string.
-pub fn format_ipv4(net_addr: u32) -> String {
-    let b = net_addr.to_ne_bytes();
-    format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
-}
-
-/// Converts a 16-byte IPv6 address into compact RFC 5952 string representation.
-pub fn format_ipv6(bytes: &[u8; 16]) -> String {
-    let ip = std::net::Ipv6Addr::from(*bytes);
-    ip.to_string()
 }
 
 /// Converts a Win32 MIB network-byte-order port field (`dwLocalPort` / `dwRemotePort`) into host `u16`.

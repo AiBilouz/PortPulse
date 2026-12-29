@@ -60,6 +60,11 @@ pub const WM_MOUSEWHEEL: u32 = 0x020A;
 pub const WM_MOUSELEAVE: u32 = 0x02A3;
 pub const WM_DPICHANGED: u32 = 0x02E0;
 pub const WM_APP_TELEMETRY: u32 = 0x8002;
+pub const WM_APP_RDNS: u32 = 0x8003;
+
+// Winsock2 reverse DNS constants
+pub const NI_MAXHOST: usize = 1025;
+pub const NI_NAMEREQD: i32 = 0x04;
 
 // Virtual keys
 pub const VK_BACK: usize = 0x08;
@@ -261,6 +266,56 @@ pub struct BITMAPINFO {
 
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
+pub struct SYSTEMTIME {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WSADATA {
+    pub wVersion: u16,
+    pub wHighVersion: u16,
+    pub iMaxSockets: u16,
+    pub iMaxUdpDg: u16,
+    pub lpVendorInfo: *mut u8,
+    pub szDescription: [u8; 257],
+    pub szSystemStatus: [u8; 129],
+}
+
+impl Default for WSADATA {
+    fn default() -> Self {
+        unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct SOCKADDR_IN {
+    pub sin_family: u16,
+    pub sin_port: u16,
+    pub sin_addr: [u8; 4],
+    pub sin_zero: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct SOCKADDR_IN6 {
+    pub sin6_family: u16,
+    pub sin6_port: u16,
+    pub sin6_flowinfo: u32,
+    pub sin6_addr: [u8; 16],
+    pub sin6_scope_id: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
 pub struct FILETIME {
     pub dwLowDateTime: u32,
     pub dwHighDateTime: u32,
@@ -358,31 +413,55 @@ pub struct MIB_UDP6ROW_OWNER_PID {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct MIB_IFROW {
-    pub wszName: [u16; 256],
-    pub dwIndex: u32,
-    pub dwType: u32,
-    pub dwMtu: u32,
-    pub dwSpeed: u32,
-    pub dwPhysAddrLen: u32,
-    pub bPhysAddr: [u8; 8],
-    pub dwAdminStatus: u32,
-    pub dwOperStatus: u32,
-    pub dwLastChange: u32,
-    pub dwInOctets: u32,
-    pub dwInUcastPkts: u32,
-    pub dwInNUcastPkts: u32,
-    pub dwInDiscards: u32,
-    pub dwInErrors: u32,
-    pub dwInUnknownProtos: u32,
-    pub dwOutOctets: u32,
-    pub dwOutUcastPkts: u32,
-    pub dwOutNUcastPkts: u32,
-    pub dwOutDiscards: u32,
-    pub dwOutErrors: u32,
-    pub dwOutQLen: u32,
-    pub dwDescrLen: u32,
-    pub bDescr: [u8; 256],
+pub struct MIB_IF_ROW2 {
+    pub InterfaceLuid: u64,
+    pub InterfaceIndex: u32,
+    pub InterfaceGuid: [u32; 4],
+    pub Alias: [u16; 257],
+    pub Description: [u16; 257],
+    pub PhysicalAddressLength: u32,
+    pub PhysicalAddress: [u8; 32],
+    pub PermanentPhysicalAddress: [u8; 32],
+    pub Mtu: u32,
+    pub Type: u32,
+    pub TunnelType: u32,
+    pub MediaType: u32,
+    pub PhysicalMediumType: u32,
+    pub AccessType: u32,
+    pub DirectionType: u32,
+    pub InterfaceAndOperStatusFlags: u8,
+    pub OperStatus: u32,
+    pub AdminStatus: u32,
+    pub MediaConnectState: u32,
+    pub NetworkGuid: [u32; 4],
+    pub ConnectionType: u32,
+    pub TransmitLinkSpeed: u64,
+    pub ReceiveLinkSpeed: u64,
+    pub InOctets: u64,
+    pub InUcastPkts: u64,
+    pub InNUcastPkts: u64,
+    pub InDiscards: u64,
+    pub InErrors: u64,
+    pub InUnknownProtos: u64,
+    pub InUcastOctets: u64,
+    pub InMulticastOctets: u64,
+    pub InBroadcastOctets: u64,
+    pub OutOctets: u64,
+    pub OutUcastPkts: u64,
+    pub OutNUcastPkts: u64,
+    pub OutDiscards: u64,
+    pub OutErrors: u64,
+    pub OutUcastOctets: u64,
+    pub OutMulticastOctets: u64,
+    pub OutBroadcastOctets: u64,
+    pub OutQLen: u64,
+}
+
+/// Header of the variable-length table returned by `GetIfTable2`.
+#[repr(C)]
+pub struct MIB_IF_TABLE2 {
+    pub NumEntries: u32,
+    pub Table: [MIB_IF_ROW2; 1],
 }
 
 #[repr(C)]
@@ -496,6 +575,21 @@ extern "system" {
     ) -> BOOL;
     pub fn TerminateProcess(hProcess: HANDLE, uExitCode: u32) -> BOOL;
     pub fn GetTickCount64() -> u64;
+    pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+}
+
+#[link(name = "ws2_32")]
+extern "system" {
+    pub fn WSAStartup(wVersionRequested: u16, lpWSAData: *mut WSADATA) -> i32;
+    pub fn getnameinfo(
+        pSockaddr: *const c_void,
+        SockaddrLength: i32,
+        pNodeBuffer: *mut u8,
+        NodeBufferSize: u32,
+        pServiceBuffer: *mut u8,
+        ServiceBufferSize: u32,
+        Flags: i32,
+    ) -> i32;
 }
 
 #[link(name = "psapi")]
@@ -525,7 +619,8 @@ extern "system" {
         TableClass: u32,
         Reserved: u32,
     ) -> u32;
-    pub fn GetIfTable(pIfTable: *mut c_void, pdwSize: *mut u32, bOrder: BOOL) -> u32;
+    pub fn GetIfTable2(Table: *mut *mut MIB_IF_TABLE2) -> u32;
+    pub fn FreeMibTable(Memory: *mut c_void);
 }
 
 #[link(name = "user32")]
@@ -549,6 +644,8 @@ extern "system" {
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn SetCapture(hWnd: HWND) -> HWND;
+    pub fn ReleaseCapture() -> BOOL;
     pub fn PostQuitMessage(nExitCode: i32);
     pub fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: u32, wMsgFilterMax: u32) -> BOOL;
     pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
@@ -965,7 +1062,7 @@ pub fn paste_from_clipboard(hwnd: HWND) -> Option<String> {
         let ptr = GlobalLock(handle) as *const u16;
         let out = if !ptr.is_null() {
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < 256 {
+            while len < 256 && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
@@ -1005,18 +1102,75 @@ pub fn confirm_dialog(hwnd: HWND, title: &str, message: &str) -> bool {
     }
 }
 
-pub fn terminate_process_by_pid(pid: u32) -> bool {
-    if pid == 0 || pid == 4 {
-        return false;
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum KillError {
+    /// The process already exited, or its PID now belongs to a different process.
+    Gone,
+    /// Ending it would crash Windows.
+    Critical,
+    AccessDenied,
+}
+
+/// An open handle to a process picked for termination.
+///
+/// Windows reuses PIDs, but not while a handle is open. Opening the process before the confirmation
+/// dialog, and checking its start time, guarantees that the process being ended is the one shown.
+pub struct KillTarget(HANDLE);
+
+impl KillTarget {
+    /// `expected_start` is the creation time seen when the process was listed, or 0 if unknown.
+    pub fn open(pid: u32, expected_start: u64) -> Result<Self, KillError> {
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        if pid <= 4 {
+            return Err(KillError::Critical);
+        }
+        let handle =
+            unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            let gone = std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
+            return Err(if gone { KillError::Gone } else { KillError::AccessDenied });
+        }
+        let target = Self(handle);
+        if expected_start != 0 && process_start_time(handle) != Some(expected_start) {
+            return Err(KillError::Gone);
+        }
+        if is_process_critical(handle) {
+            return Err(KillError::Critical);
+        }
+        Ok(target)
     }
+
+    pub fn terminate(self) -> bool {
+        unsafe { TerminateProcess(self.0, 1) != 0 }
+    }
+}
+
+impl Drop for KillTarget {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn process_start_time(handle: HANDLE) -> Option<u64> {
+    let mut created = FILETIME::default();
+    let (mut exited, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+    (ok != 0).then(|| created.as_u64())
+}
+
+fn is_process_critical(handle: HANDLE) -> bool {
+    type IsProcessCritical = unsafe extern "system" fn(HANDLE, *mut BOOL) -> BOOL;
     unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if h.is_null() {
+        let kernel32 = GetModuleHandleW(to_wide("kernel32.dll").as_ptr());
+        let proc = GetProcAddress(kernel32, c"IsProcessCritical".as_ptr().cast());
+        if proc.is_null() {
             return false;
         }
-        let ok = TerminateProcess(h, 1) != 0;
-        CloseHandle(h);
-        ok
+        let query: IsProcessCritical = std::mem::transmute(proc);
+        let mut critical: BOOL = 0;
+        query(handle, &mut critical) != 0 && critical != 0
     }
 }
 
