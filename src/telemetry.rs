@@ -52,6 +52,7 @@ impl Protocol {
         matches!(self, Protocol::Udp4 | Protocol::Udp6)
     }
 
+    #[allow(dead_code)]
     pub const fn accent(self) -> u32 {
         match self {
             Protocol::Tcp4 | Protocol::Tcp6 => theme::ACCENT_CYAN,
@@ -104,6 +105,7 @@ impl SocketState {
         }
     }
 
+    #[allow(dead_code)]
     pub const fn accent(self) -> u32 {
         match self {
             SocketState::Listen => theme::ACCENT_EMERALD,
@@ -207,6 +209,7 @@ pub struct TelemetrySnapshot {
     pub count_udp: usize,
     pub count_external: usize,
     pub cpu_history: RingHistory<HISTORY_LEN>,
+    #[allow(dead_code)]
     pub mem_history: RingHistory<HISTORY_LEN>,
     pub rx_history: RingHistory<HISTORY_LEN>,
     pub tx_history: RingHistory<HISTORY_LEN>,

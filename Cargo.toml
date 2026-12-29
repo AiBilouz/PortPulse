@@ -1,6 +1,6 @@
 [package]
 name = "port_pulse"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "PortPulse — Real-time native Windows network port, socket, and system telemetry command center in pure Rust"
 authors = ["PortPulse"]

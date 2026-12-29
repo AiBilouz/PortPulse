@@ -530,11 +530,20 @@ impl AppState {
         let s = self.scale;
         let hov = self.is_hovered(action);
         let (bg, border, fg) = if let Some(ac) = accent {
-            (
-                if hov { with_alpha(ac, 78) } else { with_alpha(ac, 44) },
-                with_alpha(ac, 200),
-                ac,
-            )
+            if ac == theme::ACCENT_ROSE {
+                (
+                    if hov { with_alpha(ac, 54) } else { with_alpha(ac, 28) },
+                    with_alpha(ac, 120),
+                    ac,
+                )
+            } else {
+                // High-craft off-white primary button on dark graphite with dark ink
+                (
+                    if hov { 0xFFFFFFFF } else { theme::TEXT_PRIMARY },
+                    theme::TEXT_PRIMARY,
+                    theme::TEXT_ON_LIGHT,
+                )
+            }
         } else {
             (
                 if hov { theme::BG_ELEVATED } else { theme::BG_SURFACE },
@@ -542,8 +551,8 @@ impl AppState {
                 theme::TEXT_PRIMARY,
             )
         };
-        c.fill_round_rect(rect, dp(6.0, s), bg);
-        c.stroke_round_rect(rect, dp(6.0, s), border, 1.0);
+        c.fill_round_rect(rect, dp(8.0, s), bg);
+        c.stroke_round_rect(rect, dp(8.0, s), border, 1.0);
         c.draw_text(label, rect, self.fonts.small_bold, self.fonts.fmt_center_mid, fg);
         self.push_zone(rect, action.clone(), true, false);
     }
@@ -569,37 +578,37 @@ impl AppState {
         let brand_r = RectF::new(lx + logo_sz + dp(10.0, s), dp(8.0, s), dp(112.0, s), dp(22.0, s));
         c.draw_text("PortPulse", brand_r, self.fonts.title, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         c.draw_text(
-            "NETWORK TELEMETRY",
+            "Network telemetry",
             RectF::new(brand_r.x, dp(29.0, s), dp(122.0, s), dp(15.0, s)),
             self.fonts.tiny,
             self.fonts.fmt_left_mid,
             theme::TEXT_MUTED,
         );
 
-        // LIVE / PAUSED pill
-        let live_r = RectF::new(brand_r.right() + dp(14.0, s), (m.top_bar.height - dp(24.0, s)) * 0.5, dp(76.0, s), dp(24.0, s));
+        // Signature live hardware status dot (quiet surface, no neon border)
+        let live_r = RectF::new(brand_r.right() + dp(12.0, s), (m.top_bar.height - dp(24.0, s)) * 0.5, dp(72.0, s), dp(24.0, s));
         let status_col = if self.paused { theme::ACCENT_AMBER } else { theme::ACCENT_EMERALD };
-        c.fill_round_rect(live_r, dp(12.0, s), with_alpha(status_col, 32));
-        c.stroke_round_rect(live_r, dp(12.0, s), with_alpha(status_col, 150), 1.0);
+        c.fill_round_rect(live_r, dp(6.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(live_r, dp(6.0, s), theme::BORDER_SUBTLE, 1.0);
         let pulse_alpha = if self.paused {
-            210
+            220
         } else if (self.anim_started.elapsed().as_millis() / 650) % 2 == 0 {
             255
         } else {
-            135
+            150
         };
         c.fill_circle(
             live_r.x + dp(13.0, s),
             live_r.y + live_r.height * 0.5,
-            dp(4.0, s),
+            dp(3.5, s),
             with_alpha(status_col, pulse_alpha),
         );
         c.draw_text(
-            if self.paused { "PAUSED" } else { "LIVE" },
-            RectF::new(live_r.x + dp(21.0, s), live_r.y, live_r.width - dp(24.0, s), live_r.height),
-            self.fonts.tiny,
+            if self.paused { "Paused" } else { "Live" },
+            RectF::new(live_r.x + dp(22.0, s), live_r.y, live_r.width - dp(26.0, s), live_r.height),
+            self.fonts.small,
             self.fonts.fmt_left_mid,
-            status_col,
+            theme::TEXT_SECONDARY,
         );
         self.push_zone(live_r, HitAction::TogglePause, true, false);
 
@@ -644,7 +653,7 @@ impl AppState {
         let s = self.scale;
         let hov = self.is_hovered(&HitAction::SearchBox);
         let bg = if self.search_focused {
-            0xFF0A1219
+            theme::BG_BASE
         } else if hov {
             theme::BG_ELEVATED
         } else {
@@ -658,13 +667,13 @@ impl AppState {
             theme::BORDER_SUBTLE
         };
 
-        c.fill_round_rect(rect, dp(6.0, s), bg);
-        c.stroke_round_rect(rect, dp(6.0, s), border, if self.search_focused { 1.4 } else { 1.0 });
+        c.fill_round_rect(rect, dp(8.0, s), bg);
+        c.stroke_round_rect(rect, dp(8.0, s), border, if self.search_focused { 1.4 } else { 1.0 });
         c.draw_search_icon(
             rect.x + dp(14.0, s),
             rect.y + rect.height * 0.5,
             dp(13.0, s),
-            if self.search_focused { theme::ACCENT_EMERALD } else { theme::TEXT_MUTED },
+            if self.search_focused { theme::ACCENT_PRIMARY } else { theme::TEXT_MUTED },
         );
 
         let has_txt = !self.search_query.is_empty();
@@ -679,7 +688,7 @@ impl AppState {
             c.draw_text(&self.search_query, txt_r, self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_PRIMARY);
         } else {
             c.draw_text(
-                "Filter port, IP, process (Ctrl+F)",
+                "Search port, IP, process",
                 txt_r,
                 self.fonts.small,
                 self.fonts.fmt_left_mid,
@@ -694,7 +703,7 @@ impl AppState {
                 0.0
             };
             let cx = (txt_r.x + tw + 1.0).min(txt_r.right() - 1.0);
-            c.draw_line(cx, rect.y + dp(7.0, s), cx, rect.bottom() - dp(7.0, s), theme::ACCENT_EMERALD, 1.5);
+            c.draw_line(cx, rect.y + dp(7.0, s), cx, rect.bottom() - dp(7.0, s), theme::ACCENT_PRIMARY, 1.5);
         }
 
         self.push_zone(rect, HitAction::SearchBox, false, true);
@@ -748,10 +757,10 @@ impl AppState {
             let active = self.active_tab == tab;
             let hov = self.is_hovered(&act);
             if active {
-                c.fill_round_rect(tr, dp(5.0, s), theme::BG_SELECTED);
-                c.stroke_round_rect(tr, dp(5.0, s), with_alpha(theme::ACCENT_EMERALD, 170), 1.0);
+                c.fill_round_rect(tr, dp(6.0, s), theme::BG_ELEVATED);
+                c.stroke_round_rect(tr, dp(6.0, s), theme::BORDER_STRONG, 1.0);
             } else if hov {
-                c.fill_round_rect(tr, dp(5.0, s), theme::BG_ELEVATED);
+                c.fill_round_rect(tr, dp(6.0, s), with_alpha(theme::BG_ELEVATED, 140));
             }
             c.draw_text(
                 tab.label(),
@@ -759,7 +768,7 @@ impl AppState {
                 if active { self.fonts.small_bold } else { self.fonts.small },
                 self.fonts.fmt_center_mid,
                 if active {
-                    theme::ACCENT_EMERALD
+                    theme::TEXT_PRIMARY
                 } else if hov {
                     theme::TEXT_PRIMARY
                 } else {
@@ -770,35 +779,38 @@ impl AppState {
             tx += tw;
         }
 
-        // Left: Live compact metric ribbon
+        // Left: Quiet inline mono telemetry strip (no glowing pills)
         if let Some(snap) = &self.snapshot {
-            let mut mx = dp(14.0, s);
-            let max_x = track_x - dp(14.0, s);
-            let pills = [
-                ("CPU", format!("{:.1}%", snap.cpu_pct), theme::ACCENT_EMERALD),
-                ("RAM", format!("{:.0}%", snap.mem_pct), theme::ACCENT_VIOLET),
-                ("RX", format_rate(snap.rx_bps), theme::ACCENT_CYAN),
-                ("TX", format_rate(snap.tx_bps), theme::ACCENT_AMBER),
-                ("LISTEN", snap.count_listening.to_string(), theme::ACCENT_EMERALD),
-                ("ESTAB", snap.count_established.to_string(), theme::ACCENT_CYAN),
+            let mut mx = dp(16.0, s);
+            let max_x = track_x - dp(16.0, s);
+            let readouts = [
+                ("CPU", format!("{:.1}%", snap.cpu_pct), theme::TEXT_PRIMARY),
+                ("Mem", format!("{:.0}%", snap.mem_pct), theme::TEXT_PRIMARY),
+                ("RX", format_rate(snap.rx_bps), theme::TEXT_SECONDARY),
+                ("TX", format_rate(snap.tx_bps), theme::ACCENT_PRIMARY),
+                ("Listen", snap.count_listening.to_string(), theme::TEXT_PRIMARY),
+                ("Estab", snap.count_established.to_string(), theme::TEXT_SECONDARY),
             ];
-            for (k, v, col) in pills {
-                let lbl = format!("{}  {}", k, v);
-                let pw = c.measure_text_width(&lbl, self.fonts.small_bold, self.fonts.fmt_left_mid) + dp(20.0, s);
-                if mx + pw > max_x {
+            for (idx, (k, v, col)) in readouts.iter().enumerate() {
+                let kw = c.measure_text_width(k, self.fonts.tiny, self.fonts.fmt_left_mid) + dp(6.0, s);
+                let vw = c.measure_text_width(v, self.fonts.mono_bold, self.fonts.fmt_left_mid) + dp(6.0, s);
+                let need = kw + vw + dp(18.0, s);
+                if mx + need > max_x {
                     break;
                 }
-                let pr = RectF::new(mx, tab_y + dp(2.0, s), pw, tab_h - dp(4.0, s));
-                c.fill_round_rect(pr, dp(5.0, s), theme::BG_SURFACE);
-                c.fill_circle(pr.x + dp(9.0, s), pr.y + pr.height * 0.5, dp(3.0, s), col);
-                c.draw_text(
-                    &lbl,
-                    RectF::new(pr.x + dp(16.0, s), pr.y, pr.width - dp(18.0, s), pr.height),
-                    self.fonts.small_bold,
-                    self.fonts.fmt_left_mid,
-                    theme::TEXT_PRIMARY,
-                );
-                mx += pw + dp(6.0, s);
+                if idx > 0 {
+                    c.draw_line(
+                        mx - dp(8.0, s),
+                        tab_y + dp(6.0, s),
+                        mx - dp(8.0, s),
+                        tab_y + tab_h - dp(6.0, s),
+                        theme::BORDER_SUBTLE,
+                        1.0,
+                    );
+                }
+                c.draw_text(k, RectF::new(mx, tab_y, kw, tab_h), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+                c.draw_text(v, RectF::new(mx + kw, tab_y, vw + dp(4.0, s), tab_h), self.fonts.mono_bold, self.fonts.fmt_left_mid, *col);
+                mx += need;
             }
         }
     }
@@ -811,66 +823,63 @@ impl AppState {
             return;
         };
 
-        let pad = m.pad;
+        let pad = dp(16.0, s);
+        let gap = dp(12.0, s);
         let inner_w = m.body.width - pad * 2.0;
-        let inner_h = m.body.height - pad * 2.0;
-        let top_row_h = (inner_h * 0.41).clamp(dp(196.0, s), dp(264.0, s));
-        let top_y = m.body.y + pad;
 
-        // 4 Top Telemetry Cards: CPU, Memory, Network RX/TX (wider), Socket Breakdown
-        let gap = dp(10.0, s);
-        let net_w = (inner_w * 0.34).max(dp(260.0, s));
-        let other_w = ((inner_w - net_w - gap * 3.0) / 3.0).max(dp(160.0, s));
+        // Row 1: 4 Clean Compact Numeric Stat Cards (numbers + comparison context, zero decorative mini-charts)
+        let stat_h = dp(78.0, s);
+        let stat_y = m.body.y + pad;
+        let stat_w = (inner_w - gap * 3.0) / 4.0;
+        let stats = [
+            (
+                "CPU load",
+                format!("{:.1}%", snap.cpu_pct),
+                format!("Peak {:.1}%  •  {} processes", snap.cpu_history.max_val(), snap.processes.len()),
+                if snap.cpu_pct > 85.0 { theme::ACCENT_ROSE } else { theme::TEXT_PRIMARY },
+            ),
+            (
+                "Memory in use",
+                format!("{:.0}%", snap.mem_pct),
+                format!("{} of {}", format_bytes(snap.mem_used_bytes), format_bytes(snap.mem_total_bytes)),
+                if snap.mem_pct > 88.0 { theme::ACCENT_ROSE } else { theme::TEXT_PRIMARY },
+            ),
+            (
+                "Live throughput",
+                format_rate(snap.tx_bps + snap.rx_bps),
+                format!("RX {}  •  TX {}", format_rate(snap.rx_bps), format_rate(snap.tx_bps)),
+                theme::ACCENT_PRIMARY,
+            ),
+            (
+                "Active sockets",
+                snap.sockets.len().to_string(),
+                format!("{} listening  •  {} external peers", snap.count_listening, snap.count_external),
+                theme::TEXT_PRIMARY,
+            ),
+        ];
 
-        let r_cpu = RectF::new(pad, top_y, other_w, top_row_h);
-        let r_mem = RectF::new(r_cpu.right() + gap, top_y, other_w, top_row_h);
-        let r_net = RectF::new(r_mem.right() + gap, top_y, net_w, top_row_h);
-        let r_sock = RectF::new(r_net.right() + gap, top_y, (m.body.width - pad - (r_net.right() + gap)).max(dp(150.0, s)), top_row_h);
+        for (i, (lbl, val, sub, val_col)) in stats.iter().enumerate() {
+            let sr = RectF::new(pad + i as f32 * (stat_w + gap), stat_y, stat_w, stat_h);
+            c.fill_round_rect(sr, dp(12.0, s), theme::BG_SURFACE);
+            c.stroke_round_rect(sr, dp(12.0, s), theme::BORDER_SUBTLE, 1.0);
+            let cp = dp(16.0, s);
+            c.draw_text(lbl, RectF::new(sr.x + cp, sr.y + dp(10.0, s), sr.width - cp * 2.0, dp(16.0, s)), self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_MUTED);
+            c.draw_text(val, RectF::new(sr.x + cp, sr.y + dp(28.0, s), sr.width - cp * 2.0, dp(26.0, s)), self.fonts.hero, self.fonts.fmt_left_mid, *val_col);
+            c.draw_text(sub, RectF::new(sr.x + cp, sr.y + dp(55.0, s), sr.width - cp * 2.0, dp(15.0, s)), self.fonts.tiny, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
+        }
 
-        // Card 1: CPU Ring Gauge + Live History Sparkline
-        self.draw_gauge_spark_card(
-            c,
-            r_cpu,
-            "CPU LOAD",
-            snap.cpu_pct,
-            &format!("{:.1}%", snap.cpu_pct),
-            &format!("{} active processes", snap.processes.len()),
-            &snap.cpu_history,
-            100.0,
-            if snap.cpu_pct > 85.0 {
-                theme::ACCENT_ROSE
-            } else if snap.cpu_pct > 65.0 {
-                theme::ACCENT_AMBER
-            } else {
-                theme::ACCENT_EMERALD
-            },
-        );
+        // Row 2: Hero Asymmetric Split — 68% Wide Dual-Channel Throughput Oscilloscope + 32% Socket Breakdown
+        let mid_y = stat_y + stat_h + gap;
+        let rem_h = (m.body.bottom() - pad - mid_y - gap).max(dp(220.0, s));
+        let mid_h = (rem_h * 0.48).clamp(dp(172.0, s), dp(224.0, s));
+        let hero_w = ((inner_w - gap) * 0.68).max(dp(340.0, s));
+        let side_w = inner_w - gap - hero_w;
 
-        // Card 2: Memory Ring Gauge + Live History Sparkline
-        self.draw_gauge_spark_card(
-            c,
-            r_mem,
-            "MEMORY USAGE",
-            snap.mem_pct,
-            &format!("{:.0}%", snap.mem_pct),
-            &format!("{} / {}", format_bytes(snap.mem_used_bytes), format_bytes(snap.mem_total_bytes)),
-            &snap.mem_history,
-            100.0,
-            if snap.mem_pct > 88.0 {
-                theme::ACCENT_ROSE
-            } else {
-                theme::ACCENT_VIOLET
-            },
-        );
+        self.draw_network_chart_card(c, RectF::new(pad, mid_y, hero_w, mid_h), &snap);
+        self.draw_socket_summary_card(c, RectF::new(pad + hero_w + gap, mid_y, side_w, mid_h), &snap);
 
-        // Card 3: Dual-Channel Live Network RX/TX Throughput Chart
-        self.draw_network_chart_card(c, r_net, &snap);
-
-        // Card 4: Socket State Breakdown Card
-        self.draw_socket_summary_card(c, r_sock, &snap);
-
-        // Bottom Row Split: Left = Active Listening Services, Right = Top Processes
-        let bot_y = top_y + top_row_h + gap;
+        // Row 3: Actionable Lists — Listening Ports & Top Processes
+        let bot_y = mid_y + mid_h + gap;
         let bot_h = (m.body.bottom() - pad - bot_y).max(dp(120.0, s));
         let left_w = (inner_w - gap) * 0.52;
         let right_w = inner_w - gap - left_w;
@@ -879,7 +888,7 @@ impl AppState {
         self.draw_overview_processes_card(c, RectF::new(pad + left_w + gap, bot_y, right_w, bot_h), &snap);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     fn draw_gauge_spark_card(
         &mut self,
         c: &Canvas,
@@ -959,127 +968,93 @@ impl AppState {
 
     fn draw_network_chart_card(&mut self, c: &Canvas, rect: RectF, snap: &TelemetrySnapshot) {
         let s = self.scale;
-        let pad = dp(14.0, s);
-        c.fill_round_rect(rect, dp(10.0, s), theme::BG_SURFACE);
-        c.stroke_round_rect(rect, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
+        let pad = dp(16.0, s);
+        c.fill_round_rect(rect, dp(12.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(rect, dp(12.0, s), theme::BORDER_SUBTLE, 1.0);
 
         c.draw_text(
-            "LIVE NETWORK THROUGHPUT",
-            RectF::new(rect.x + pad, rect.y + dp(10.0, s), rect.width * 0.65, dp(14.0, s)),
-            self.fonts.tiny,
+            "Network throughput",
+            RectF::new(rect.x + pad, rect.y + dp(12.0, s), dp(160.0, s), dp(18.0, s)),
+            self.fonts.body_bold,
             self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
+            theme::TEXT_PRIMARY,
         );
 
         let rx_peak = snap.rx_history.max_val();
         let tx_peak = snap.tx_history.max_val();
         let y_scale = rx_peak.max(tx_peak).max(4096.0) * 1.15;
 
+        // Compact inline series legend & scale on header line
+        let leg_y = rect.y + dp(12.0, s);
+        let scale_w = dp(112.0, s);
         c.draw_text(
-            &format!("Scale {}", format_rate(y_scale as f64)),
-            RectF::new(rect.right() - pad - dp(115.0, s), rect.y + dp(10.0, s), dp(115.0, s), dp(14.0, s)),
-            self.fonts.tiny,
+            &format!("Max {}", format_rate(y_scale as f64)),
+            RectF::new(rect.right() - pad - scale_w, leg_y, scale_w, dp(18.0, s)),
+            self.fonts.mono,
             self.fonts.fmt_right_mid,
             theme::TEXT_MUTED,
         );
 
-        // Two-column RX / TX Hero Readouts
-        let row_y = rect.y + dp(30.0, s);
-        let half_w = (rect.width - pad * 2.0 - dp(10.0, s)) * 0.5;
+        let tx_lbl = format!("Upload {}", format_rate(snap.tx_bps));
+        let rx_lbl = format!("Download {}", format_rate(snap.rx_bps));
+        let lx0 = rect.x + pad + dp(164.0, s);
+        c.fill_circle(lx0 + dp(4.0, s), leg_y + dp(9.0, s), dp(3.5, s), theme::ACCENT_PRIMARY);
+        c.draw_text(&tx_lbl, RectF::new(lx0 + dp(13.0, s), leg_y, dp(124.0, s), dp(18.0, s)), self.fonts.small_bold, self.fonts.fmt_left_mid, theme::ACCENT_PRIMARY);
+        let lx1 = lx0 + dp(142.0, s);
+        c.fill_circle(lx1 + dp(4.0, s), leg_y + dp(9.0, s), dp(3.5, s), theme::ACCENT_CYAN);
+        c.draw_text(&rx_lbl, RectF::new(lx1 + dp(13.0, s), leg_y, dp(136.0, s), dp(18.0, s)), self.fonts.small, self.fonts.fmt_left_mid, theme::TEXT_SECONDARY);
 
-        // RX Download
-        c.fill_circle(rect.x + pad + dp(4.0, s), row_y + dp(8.0, s), dp(4.0, s), theme::ACCENT_CYAN);
-        c.draw_text(
-            "DOWNLOAD (RX)",
-            RectF::new(rect.x + pad + dp(13.0, s), row_y, half_w - dp(13.0, s), dp(16.0, s)),
-            self.fonts.tiny,
-            self.fonts.fmt_left_mid,
-            theme::TEXT_SECONDARY,
-        );
-        c.draw_text(
-            &format_rate(snap.rx_bps),
-            RectF::new(rect.x + pad, row_y + dp(17.0, s), half_w, dp(24.0, s)),
-            self.fonts.title,
-            self.fonts.fmt_left_mid,
-            theme::ACCENT_CYAN,
-        );
-
-        // TX Upload
-        let tx_x = rect.x + pad + half_w + dp(10.0, s);
-        c.fill_circle(tx_x + dp(4.0, s), row_y + dp(8.0, s), dp(4.0, s), theme::ACCENT_AMBER);
-        c.draw_text(
-            "UPLOAD (TX)",
-            RectF::new(tx_x + dp(13.0, s), row_y, half_w - dp(13.0, s), dp(16.0, s)),
-            self.fonts.tiny,
-            self.fonts.fmt_left_mid,
-            theme::TEXT_SECONDARY,
-        );
-        c.draw_text(
-            &format_rate(snap.tx_bps),
-            RectF::new(tx_x, row_y + dp(17.0, s), half_w, dp(24.0, s)),
-            self.fonts.title,
-            self.fonts.fmt_left_mid,
-            theme::ACCENT_AMBER,
-        );
-
-        let chart_y = row_y + dp(48.0, s);
+        let chart_y = rect.y + dp(38.0, s);
         let chart_r = RectF::new(
             rect.x + pad,
             chart_y,
             (rect.width - pad * 2.0).max(20.0),
-            (rect.bottom() - dp(12.0, s) - chart_y).max(dp(44.0, s)),
+            (rect.bottom() - dp(14.0, s) - chart_y).max(dp(64.0, s)),
         );
-        c.fill_round_rect(chart_r, dp(6.0, s), theme::BG_BASE);
+        c.fill_round_rect(chart_r, dp(8.0, s), theme::BG_BASE);
+        c.stroke_round_rect(chart_r, dp(8.0, s), theme::BORDER_SUBTLE, 1.0);
         for k in 1..=3 {
             let gy = chart_r.y + chart_r.height * (k as f32 / 4.0);
-            c.draw_dotted_line(chart_r.x + 4.0, gy, chart_r.right() - 4.0, gy, 0xFF1A2535, 1.0);
+            c.draw_dotted_line(chart_r.x + 6.0, gy, chart_r.right() - 6.0, gy, theme::BORDER_SUBTLE, 1.0);
         }
 
         snap.rx_history.copy_chronological(&mut self.chart_scratch);
         snap.tx_history.copy_chronological(&mut self.chart_scratch_2);
-        let inner = chart_r.inset(dp(4.0, s), dp(5.0, s));
-        c.draw_area_series(inner, &self.chart_scratch, HISTORY_LEN, y_scale, theme::ACCENT_CYAN, dp(2.0, s));
-        c.draw_area_series(inner, &self.chart_scratch_2, HISTORY_LEN, y_scale, theme::ACCENT_AMBER, dp(1.8, s));
+        let inner = chart_r.inset(dp(6.0, s), dp(8.0, s));
+        c.draw_area_series(inner, &self.chart_scratch, HISTORY_LEN, y_scale, theme::ACCENT_CYAN, dp(1.7, s));
+        c.draw_area_series(inner, &self.chart_scratch_2, HISTORY_LEN, y_scale, theme::ACCENT_PRIMARY, dp(2.2, s));
     }
 
     fn draw_socket_summary_card(&mut self, c: &Canvas, rect: RectF, snap: &TelemetrySnapshot) {
         let s = self.scale;
-        let pad = dp(14.0, s);
-        c.fill_round_rect(rect, dp(10.0, s), theme::BG_SURFACE);
-        c.stroke_round_rect(rect, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
+        let pad = dp(16.0, s);
+        c.fill_round_rect(rect, dp(12.0, s), theme::BG_SURFACE);
+        c.stroke_round_rect(rect, dp(12.0, s), theme::BORDER_SUBTLE, 1.0);
 
         c.draw_text(
-            "SOCKET TELEMETRY",
-            RectF::new(rect.x + pad, rect.y + dp(10.0, s), rect.width - pad * 2.0, dp(14.0, s)),
-            self.fonts.tiny,
-            self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
-        );
-
-        let total = snap.sockets.len().max(1);
-        c.draw_text(
-            &format!("{}", snap.sockets.len()),
-            RectF::new(rect.x + pad, rect.y + dp(28.0, s), dp(80.0, s), dp(28.0, s)),
-            self.fonts.hero,
+            "Socket states",
+            RectF::new(rect.x + pad, rect.y + dp(12.0, s), rect.width * 0.55, dp(18.0, s)),
+            self.fonts.body_bold,
             self.fonts.fmt_left_mid,
             theme::TEXT_PRIMARY,
         );
         c.draw_text(
-            &format!("{} external peers", snap.count_external),
-            RectF::new(rect.x + pad + dp(68.0, s), rect.y + dp(34.0, s), rect.width - pad * 2.0 - dp(68.0, s), dp(18.0, s)),
-            self.fonts.small,
+            &format!("{} total", snap.sockets.len()),
+            RectF::new(rect.right() - pad - dp(96.0, s), rect.y + dp(12.0, s), dp(96.0, s), dp(18.0, s)),
+            self.fonts.mono,
             self.fonts.fmt_right_mid,
-            theme::ACCENT_CYAN,
+            theme::TEXT_MUTED,
         );
 
-        // Stacked state bar
-        let bar_r = RectF::new(rect.x + pad, rect.y + dp(62.0, s), rect.width - pad * 2.0, dp(8.0, s));
-        c.fill_round_rect(bar_r, dp(4.0, s), theme::BG_BASE);
+        let total = snap.sockets.len().max(1);
+        // Stacked proportion bar (quiet neutral steps + single Signal Amber lead)
+        let bar_r = RectF::new(rect.x + pad, rect.y + dp(38.0, s), rect.width - pad * 2.0, dp(7.0, s));
+        c.fill_round_rect(bar_r, dp(3.5, s), theme::BG_BASE);
         let segs = [
-            (snap.count_listening, theme::ACCENT_EMERALD),
+            (snap.count_listening, theme::ACCENT_PRIMARY),
             (snap.count_established, theme::ACCENT_CYAN),
             (snap.count_udp, theme::ACCENT_VIOLET),
-            (snap.count_time_wait, theme::ACCENT_AMBER),
+            (snap.count_time_wait, 0xFF45454E),
         ];
         let mut bx = bar_r.x;
         for (cnt, col) in segs {
@@ -1088,29 +1063,29 @@ impl AppState {
             }
             let sw = ((cnt as f32 / total as f32) * bar_r.width).max(dp(4.0, s)).min(bar_r.right() - bx);
             if sw > 1.0 {
-                c.fill_round_rect(RectF::new(bx, bar_r.y, sw - 1.0, bar_r.height), dp(3.0, s), col);
+                c.fill_round_rect(RectF::new(bx, bar_r.y, sw - 1.5, bar_r.height), dp(3.0, s), col);
                 bx += sw;
             }
         }
 
-        // Breakdown rows (clickable to jump straight into filtered Sockets tab!)
+        // Breakdown rows (clickable to jump straight into filtered Sockets tab)
         let rows = [
-            ("Listening Ports", snap.count_listening, theme::ACCENT_EMERALD, SocketFilter::Listening),
+            ("Listening ports", snap.count_listening, theme::ACCENT_PRIMARY, SocketFilter::Listening),
             ("Established TCP", snap.count_established, theme::ACCENT_CYAN, SocketFilter::Established),
-            ("UDP Endpoints", snap.count_udp, theme::ACCENT_VIOLET, SocketFilter::Udp),
-            ("Time Wait", snap.count_time_wait, theme::ACCENT_AMBER, SocketFilter::Tcp),
+            ("UDP endpoints", snap.count_udp, theme::ACCENT_VIOLET, SocketFilter::Udp),
+            ("Time wait", snap.count_time_wait, 0xFF5A5A64, SocketFilter::Tcp),
         ];
         let mut ry = bar_r.bottom() + dp(12.0, s);
-        let avail_h = (rect.bottom() - dp(10.0, s) - ry).max(dp(60.0, s));
-        let step = (avail_h / rows.len() as f32).clamp(dp(20.0, s), dp(28.0, s));
+        let avail_h = (rect.bottom() - dp(12.0, s) - ry).max(dp(60.0, s));
+        let step = (avail_h / rows.len() as f32).clamp(dp(22.0, s), dp(30.0, s));
 
         for (lbl, cnt, col, filt) in rows {
             let rr = RectF::new(rect.x + dp(8.0, s), ry, rect.width - dp(16.0, s), step - dp(2.0, s));
             let act = HitAction::SockFilter(filt);
             if self.is_hovered(&act) {
-                c.fill_round_rect(rr, dp(5.0, s), theme::BG_ELEVATED);
+                c.fill_round_rect(rr, dp(6.0, s), theme::BG_ELEVATED);
             }
-            c.fill_circle(rr.x + dp(10.0, s), rr.y + rr.height * 0.5, dp(3.8, s), col);
+            c.fill_circle(rr.x + dp(10.0, s), rr.y + rr.height * 0.5, dp(3.5, s), col);
             c.draw_text(
                 lbl,
                 RectF::new(rr.x + dp(20.0, s), rr.y, rr.width - dp(66.0, s), rr.height),
@@ -1120,7 +1095,7 @@ impl AppState {
             );
             c.draw_text(
                 &cnt.to_string(),
-                RectF::new(rr.right() - dp(48.0, s), rr.y, dp(42.0, s), rr.height),
+                RectF::new(rr.right() - dp(52.0, s), rr.y, dp(44.0, s), rr.height),
                 self.fonts.mono_bold,
                 self.fonts.fmt_right_mid,
                 theme::TEXT_PRIMARY,
@@ -1136,20 +1111,20 @@ impl AppState {
         c.fill_round_rect(rect, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(rect, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
 
-        let hdr_h = dp(34.0, s);
+        let hdr_h = dp(36.0, s);
         c.draw_text(
-            "ACTIVE LISTENING PORTS",
+            "Listening ports",
             RectF::new(rect.x + pad, rect.y, rect.width * 0.6, hdr_h),
-            self.fonts.tiny,
+            self.fonts.body_bold,
             self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
+            theme::TEXT_PRIMARY,
         );
         c.draw_text(
             "Click any port to inspect",
-            RectF::new(rect.right() - pad - dp(150.0, s), rect.y, dp(150.0, s), hdr_h),
+            RectF::new(rect.right() - pad - dp(160.0, s), rect.y, dp(160.0, s), hdr_h),
             self.fonts.tiny,
             self.fonts.fmt_right_mid,
-            theme::ACCENT_EMERALD,
+            theme::TEXT_MUTED,
         );
         c.draw_line(rect.x, rect.y + hdr_h, rect.right(), rect.y + hdr_h, theme::BORDER_SUBTLE, 1.0);
 
@@ -1195,14 +1170,14 @@ impl AppState {
                 RectF::new(x, y, c_port - dp(4.0, s), row_h),
                 self.fonts.mono_bold,
                 self.fonts.fmt_left_mid,
-                theme::ACCENT_EMERALD,
+                theme::ACCENT_PRIMARY,
             );
             x += c_port;
 
             if let Some(svc) = sock.service {
-                let b = RectF::new(x, y + dp(6.0, s), dp(68.0, s), dp(18.0, s));
-                c.fill_round_rect(b, dp(9.0, s), with_alpha(theme::ACCENT_CYAN, 32));
-                c.draw_text(svc, b, self.fonts.tiny, self.fonts.fmt_center_mid, theme::ACCENT_CYAN);
+                let b = RectF::new(x, y + dp(6.0, s), dp(64.0, s), dp(18.0, s));
+                c.fill_round_rect(b, dp(4.0, s), theme::BG_ELEVATED);
+                c.draw_text(svc, b, self.fonts.tiny, self.fonts.fmt_center_mid, theme::TEXT_SECONDARY);
             } else {
                 c.draw_text(
                     sock.proto.label(),
@@ -1251,20 +1226,20 @@ impl AppState {
         c.fill_round_rect(rect, dp(10.0, s), theme::BG_SURFACE);
         c.stroke_round_rect(rect, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
 
-        let hdr_h = dp(34.0, s);
+        let hdr_h = dp(36.0, s);
         c.draw_text(
-            "TOP PROCESSES (CPU & MEMORY)",
+            "Top processes",
             RectF::new(rect.x + pad, rect.y, rect.width * 0.65, hdr_h),
-            self.fonts.tiny,
+            self.fonts.body_bold,
             self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
+            theme::TEXT_PRIMARY,
         );
         c.draw_text(
             "Click to filter sockets",
-            RectF::new(rect.right() - pad - dp(140.0, s), rect.y, dp(140.0, s), hdr_h),
+            RectF::new(rect.right() - pad - dp(150.0, s), rect.y, dp(150.0, s), hdr_h),
             self.fonts.tiny,
             self.fonts.fmt_right_mid,
-            theme::ACCENT_CYAN,
+            theme::TEXT_MUTED,
         );
         c.draw_line(rect.x, rect.y + hdr_h, rect.right(), rect.y + hdr_h, theme::BORDER_SUBTLE, 1.0);
 
@@ -1455,23 +1430,24 @@ impl AppState {
             };
             c.fill_round_rect(
                 pr,
-                dp(13.0, s),
+                dp(6.0, s),
                 if active {
-                    with_alpha(accent, 46)
+                    theme::TEXT_PRIMARY
                 } else if hov {
                     theme::BG_ELEVATED
                 } else {
                     theme::BG_SURFACE
                 },
             );
-            c.stroke_round_rect(pr, dp(13.0, s), if active { accent } else { theme::BORDER_SUBTLE }, 1.0);
+            c.stroke_round_rect(pr, dp(6.0, s), if active { theme::TEXT_PRIMARY } else { theme::BORDER_SUBTLE }, 1.0);
             c.draw_text(
                 &lbl,
                 pr,
                 if active { self.fonts.small_bold } else { self.fonts.small },
                 self.fonts.fmt_center_mid,
-                if active { accent } else { theme::TEXT_SECONDARY },
+                if active { theme::TEXT_ON_LIGHT } else { theme::TEXT_SECONDARY },
             );
+            let _ = accent;
             self.push_zone(pr, act, true, false);
             px += pw + dp(6.0, s);
         }
@@ -1554,24 +1530,28 @@ impl AppState {
             let sock = &snap.sockets[si];
             let mut x = table_panel.x + dp(8.0, s);
 
-            // Proto badge
-            let pb = RectF::new(x, y + dp(6.0, s), dp(44.0, s), dp(18.0, s));
-            c.fill_round_rect(pb, dp(4.0, s), with_alpha(sock.proto.accent(), 30));
-            c.draw_text(sock.proto.label(), pb, self.fonts.tiny, self.fonts.fmt_center_mid, sock.proto.accent());
+            // Quiet mono protocol label
+            c.draw_text(
+                sock.proto.label(),
+                RectF::new(x, y, c_proto - dp(6.0, s), row_h),
+                self.fonts.mono,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_SECONDARY,
+            );
             x += c_proto;
 
-            // Port + optional service badge
+            // Port + quiet neutral service tag
             c.draw_text(
                 &sock.local_port.to_string(),
                 RectF::new(x, y, dp(48.0, s), row_h),
                 self.fonts.mono_bold,
                 self.fonts.fmt_left_mid,
-                theme::TEXT_PRIMARY,
+                if sock.state == SocketState::Listen { theme::ACCENT_PRIMARY } else { theme::TEXT_PRIMARY },
             );
             if let Some(svc) = sock.service {
-                let sb = RectF::new(x + dp(48.0, s), y + dp(6.0, s), dp(62.0, s), dp(18.0, s));
-                c.fill_round_rect(sb, dp(9.0, s), with_alpha(theme::ACCENT_EMERALD, 28));
-                c.draw_text(svc, sb, self.fonts.tiny, self.fonts.fmt_center_mid, theme::ACCENT_EMERALD);
+                let sb = RectF::new(x + dp(48.0, s), y + dp(6.0, s), dp(60.0, s), dp(18.0, s));
+                c.fill_round_rect(sb, dp(4.0, s), theme::BG_ELEVATED);
+                c.draw_text(svc, sb, self.fonts.tiny, self.fonts.fmt_center_mid, theme::TEXT_SECONDARY);
             }
             x += c_port;
 
@@ -1596,14 +1576,19 @@ impl AppState {
                 RectF::new(x, y, c_remote - dp(6.0, s), row_h),
                 self.fonts.mono,
                 self.fonts.fmt_left_mid,
-                if sock.is_external { theme::ACCENT_CYAN } else { theme::TEXT_MUTED },
+                if sock.is_external { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
             );
             x += c_remote;
 
-            // State badge
-            let stb = RectF::new(x, y + dp(6.0, s), dp(92.0, s), dp(18.0, s));
-            c.fill_round_rect(stb, dp(9.0, s), with_alpha(sock.state.accent(), 34));
-            c.draw_text(sock.state.label(), stb, self.fonts.tiny, self.fonts.fmt_center_mid, sock.state.accent());
+            // Quiet status dot + state text (no neon pill per row)
+            c.fill_circle(x + dp(5.0, s), y + row_h * 0.5, dp(3.2, s), sock.state.accent());
+            c.draw_text(
+                sock.state.label(),
+                RectF::new(x + dp(14.0, s), y, c_state - dp(18.0, s), row_h),
+                self.fonts.tiny,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_SECONDARY,
+            );
             x += c_state;
 
             // Process name
@@ -1666,11 +1651,11 @@ impl AppState {
         c.stroke_round_rect(panel, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
 
         c.draw_text(
-            "ENDPOINT INSPECTOR",
-            RectF::new(panel.x + pad, panel.y + dp(12.0, s), panel.width - pad * 2.0, dp(14.0, s)),
-            self.fonts.tiny,
+            "Endpoint inspector",
+            RectF::new(panel.x + pad, panel.y + dp(12.0, s), panel.width - pad * 2.0, dp(16.0, s)),
+            self.fonts.small_bold,
             self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
+            theme::TEXT_SECONDARY,
         );
 
         let Some(sock) = sock_opt else {
@@ -1696,20 +1681,20 @@ impl AppState {
             self.fonts.fmt_left_mid,
             theme::TEXT_PRIMARY,
         );
-        let sb = RectF::new(panel.right() - pad - dp(92.0, s), y + dp(4.0, s), dp(92.0, s), dp(20.0, s));
-        c.fill_round_rect(sb, dp(10.0, s), with_alpha(sock.state.accent(), 38));
-        c.stroke_round_rect(sb, dp(10.0, s), with_alpha(sock.state.accent(), 160), 1.0);
+        let sb = RectF::new(panel.right() - pad - dp(90.0, s), y + dp(4.0, s), dp(90.0, s), dp(20.0, s));
+        c.fill_round_rect(sb, dp(5.0, s), theme::BG_ELEVATED);
+        c.stroke_round_rect(sb, dp(5.0, s), theme::BORDER_STRONG, 1.0);
         c.draw_text(sock.state.label(), sb, self.fonts.tiny, self.fonts.fmt_center_mid, sock.state.accent());
         y += dp(36.0, s);
 
         let proc_info = snap.processes.iter().find(|p| p.pid == sock.pid);
 
         let kv_rows = [
-            ("PROCESS", format!("{}  (PID {})", sock.process_name, sock.pid)),
-            ("SERVICE", sock.service.unwrap_or("Custom / Ephemeral").to_string()),
-            ("LOCAL ENDPOINT", format!("{}:{}", sock.local_addr, sock.local_port)),
+            ("Process", format!("{}  (PID {})", sock.process_name, sock.pid)),
+            ("Service", sock.service.unwrap_or("Custom / Ephemeral").to_string()),
+            ("Local endpoint", format!("{}:{}", sock.local_addr, sock.local_port)),
             (
-                "REMOTE PEER",
+                "Remote peer",
                 if sock.remote_port > 0 {
                     format!("{}:{}", sock.remote_addr, sock.remote_port)
                 } else {
@@ -1717,13 +1702,13 @@ impl AppState {
                 },
             ),
             (
-                "PROCESS MEMORY",
+                "Memory",
                 proc_info
                     .map(|p| format!("{}  •  {} threads", format_bytes(p.memory_bytes), p.threads))
                     .unwrap_or_else(|| String::from("Protected / Kernel")),
             ),
             (
-                "EXECUTABLE PATH",
+                "Executable",
                 if sock.exe_path.is_empty() {
                     String::from("System / Protected")
                 } else {
@@ -1750,7 +1735,7 @@ impl AppState {
                 &v,
                 RectF::new(r.x + dp(9.0, s), r.y + dp(18.0, s), r.width - dp(16.0, s), dp(17.0, s)),
                 self.fonts.small_bold,
-                if k == "EXECUTABLE PATH" {
+                if k == "Executable" {
                     self.fonts.fmt_path_mid
                 } else {
                     self.fonts.fmt_left_mid
@@ -1976,16 +1961,14 @@ impl AppState {
             }
             x += c_mem;
 
-            // Sockets pill
+            // Quiet mono socket count (no glowing pill per row)
             if proc.socket_count > 0 {
-                let sb = RectF::new(x + dp(18.0, s), y + dp(6.0, s), c_sock - dp(26.0, s), dp(18.0, s));
-                c.fill_round_rect(sb, dp(9.0, s), with_alpha(theme::ACCENT_EMERALD, 32));
                 c.draw_text(
                     &format!("{} open", proc.socket_count),
-                    sb,
-                    self.fonts.tiny,
-                    self.fonts.fmt_center_mid,
-                    theme::ACCENT_EMERALD,
+                    RectF::new(x, y, c_sock - dp(8.0, s), row_h),
+                    self.fonts.mono,
+                    self.fonts.fmt_right_mid,
+                    theme::ACCENT_PRIMARY,
                 );
             } else {
                 c.draw_text(
@@ -2041,13 +2024,13 @@ impl AppState {
         // Top section: Network Adapter Cards in 2-column grid
         let mut y = m.body.y + pad;
         c.draw_text(
-            &format!("NETWORK INTERFACES  •  {} active adapters detected", snap.interfaces.len()),
+            &format!("Network interfaces  •  {} active adapters", snap.interfaces.len()),
             RectF::new(pad, y, inner_w, dp(18.0, s)),
-            self.fonts.tiny,
+            self.fonts.small_bold,
             self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
+            theme::TEXT_SECONDARY,
         );
-        y += dp(22.0, s);
+        y += dp(24.0, s);
 
         let cols = if inner_w > dp(740.0, s) { 2 } else { 1 };
         let card_w = (inner_w - gap * (cols - 1) as f32) / cols as f32;
@@ -2061,28 +2044,18 @@ impl AppState {
             let cx = pad + col as f32 * (card_w + gap);
             let cy = y + row as f32 * (card_h + gap);
             let r = RectF::new(cx, cy, card_w, card_h);
-            c.fill_round_rect(r, dp(10.0, s), theme::BG_SURFACE);
-            c.stroke_round_rect(
-                r,
-                dp(10.0, s),
-                if nic.is_up && !nic.is_loopback {
-                    with_alpha(theme::ACCENT_EMERALD, 110)
-                } else {
-                    theme::BORDER_SUBTLE
-                },
-                1.0,
-            );
+            c.fill_round_rect(r, dp(12.0, s), theme::BG_SURFACE);
+            c.stroke_round_rect(r, dp(12.0, s), theme::BORDER_SUBTLE, 1.0);
 
             let p = dp(14.0, s);
             let status_col = if nic.is_up { theme::ACCENT_EMERALD } else { theme::ACCENT_SLATE };
-            let badge = RectF::new(r.right() - p - dp(54.0, s), r.y + dp(11.0, s), dp(54.0, s), dp(19.0, s));
-            c.fill_round_rect(badge, dp(9.0, s), with_alpha(status_col, 34));
+            c.fill_circle(r.right() - p - dp(38.0, s), r.y + dp(20.0, s), dp(3.5, s), status_col);
             c.draw_text(
-                if nic.is_up { "UP" } else { "DOWN" },
-                badge,
-                self.fonts.tiny,
-                self.fonts.fmt_center_mid,
-                status_col,
+                if nic.is_up { "Up" } else { "Down" },
+                RectF::new(r.right() - p - dp(30.0, s), r.y + dp(11.0, s), dp(30.0, s), dp(18.0, s)),
+                self.fonts.small,
+                self.fonts.fmt_left_mid,
+                theme::TEXT_SECONDARY,
             );
 
             c.draw_text(
@@ -2094,7 +2067,7 @@ impl AppState {
             );
 
             let meta = format!(
-                "{}  •  Link: {}  •  MAC: {}  •  {} errors",
+                "{}  •  Link {}  •  MAC {}  •  {} errors",
                 nic.kind,
                 format_link_speed(nic.speed_bps),
                 nic.mac,
@@ -2113,10 +2086,10 @@ impl AppState {
             let mh = r.bottom() - dp(10.0, s) - my;
             let mw = (r.width - p * 2.0 - dp(18.0, s)) / 4.0;
             let metrics = [
-                ("RX RATE", format_rate(nic.rx_bps), theme::ACCENT_CYAN),
-                ("TX RATE", format_rate(nic.tx_bps), theme::ACCENT_AMBER),
-                ("TOTAL RX", format_bytes(nic.total_rx), theme::TEXT_PRIMARY),
-                ("TOTAL TX", format_bytes(nic.total_tx), theme::TEXT_PRIMARY),
+                ("RX rate", format_rate(nic.rx_bps), theme::TEXT_PRIMARY),
+                ("TX rate", format_rate(nic.tx_bps), theme::ACCENT_PRIMARY),
+                ("Total RX", format_bytes(nic.total_rx), theme::TEXT_PRIMARY),
+                ("Total TX", format_bytes(nic.total_tx), theme::TEXT_PRIMARY),
             ];
             for (k_i, (k, v, col)) in metrics.iter().enumerate() {
                 let mr = RectF::new(r.x + p + k_i as f32 * (mw + dp(6.0, s)), my, mw, mh);
@@ -2148,11 +2121,11 @@ impl AppState {
         c.stroke_round_rect(deck, dp(10.0, s), theme::BORDER_SUBTLE, 1.0);
         let dp_pad = dp(14.0, s);
         c.draw_text(
-            "LISTENING SERVICES QUICK DECK  •  Click any HTTP port to launch in browser, or any service to inspect",
+            "Listening services  •  Click any HTTP port to open in browser, or any service to inspect",
             RectF::new(deck.x + dp_pad, deck.y + dp(10.0, s), deck.width - dp_pad * 2.0, dp(16.0, s)),
-            self.fonts.tiny,
+            self.fonts.small_bold,
             self.fonts.fmt_left_mid,
-            theme::TEXT_MUTED,
+            theme::TEXT_SECONDARY,
         );
 
         let mut seen_ports = Vec::new();
@@ -2185,17 +2158,11 @@ impl AppState {
                 HitAction::OverviewPortClick(sock.local_port, sock.pid)
             };
             let hov = self.is_hovered(&act);
-            c.fill_round_rect(tr, dp(7.0, s), if hov { theme::BG_ELEVATED } else { theme::BG_BASE });
+            c.fill_round_rect(tr, dp(8.0, s), if hov { theme::BG_ELEVATED } else { theme::BG_BASE });
             c.stroke_round_rect(
                 tr,
-                dp(7.0, s),
-                if hov {
-                    theme::ACCENT_EMERALD
-                } else if is_web {
-                    with_alpha(theme::ACCENT_CYAN, 110)
-                } else {
-                    theme::BORDER_SUBTLE
-                },
+                dp(8.0, s),
+                if hov { theme::ACCENT_PRIMARY } else { theme::BORDER_SUBTLE },
                 1.0,
             );
             c.draw_text(
@@ -2203,7 +2170,7 @@ impl AppState {
                 RectF::new(tr.x + dp(10.0, s), tr.y + dp(6.0, s), dp(64.0, s), dp(20.0, s)),
                 self.fonts.heading,
                 self.fonts.fmt_left_mid,
-                if is_web { theme::ACCENT_CYAN } else { theme::ACCENT_EMERALD },
+                if is_web { theme::ACCENT_PRIMARY } else { theme::TEXT_PRIMARY },
             );
             if let Some(svc) = sock.service {
                 c.draw_text(
@@ -2247,7 +2214,7 @@ impl AppState {
             txt_r,
             self.fonts.small_bold,
             if right { self.fonts.fmt_right_mid } else { self.fonts.fmt_left_mid },
-            if is_sorted { theme::ACCENT_EMERALD } else { theme::TEXT_SECONDARY },
+            if is_sorted { theme::ACCENT_PRIMARY } else { theme::TEXT_SECONDARY },
         );
         if is_sorted {
             let chev_x = if right {
@@ -2256,7 +2223,7 @@ impl AppState {
                 let tw = c.measure_text_width(lbl, self.fonts.small_bold, self.fonts.fmt_left_mid);
                 (hr.x + tw + dp(8.0, s)).min(hr.right() - dp(5.0, s))
             };
-            c.draw_sort_chevron(chev_x, hr.y + hr.height * 0.5, dp(9.0, s), self.sort_desc, theme::ACCENT_EMERALD);
+            c.draw_sort_chevron(chev_x, hr.y + hr.height * 0.5, dp(9.0, s), self.sort_desc, theme::ACCENT_PRIMARY);
         }
         if let Some(ck) = col_opt {
             self.push_zone(hr, HitAction::SortHeader(ck), true, false);
@@ -2293,11 +2260,11 @@ impl AppState {
         }
         c.fill_round_rect(self.scroll_info.track, dp(4.0, s), theme::BG_BASE);
         let col = if self.dragging_scroll {
-            theme::ACCENT_EMERALD
+            theme::ACCENT_PRIMARY
         } else if self.is_hovered(&HitAction::ScrollbarTrack) {
-            0xFF3E556B
+            theme::BORDER_STRONG
         } else {
-            0xFF263547
+            theme::BORDER_SUBTLE
         };
         c.fill_round_rect(self.scroll_info.thumb, dp(4.0, s), col);
         self.push_zone(self.scroll_info.track, HitAction::ScrollbarTrack, true, false);

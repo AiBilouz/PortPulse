@@ -424,6 +424,7 @@ impl Canvas {
         }
     }
 
+    #[allow(dead_code)]
     pub fn fill_round_gradient_v(&self, r: RectF, radius: f32, top_argb: u32, bot_argb: u32) {
         if r.width <= 0.0 || r.height <= 0.0 {
             return;
@@ -596,8 +597,8 @@ impl Canvas {
                 let mut brush = null_mut();
                 let rc = GdipCreateLineBrushFromRect(
                     &bounds,
-                    with_alpha(line_color, 72),
-                    with_alpha(line_color, 4),
+                    with_alpha(line_color, 44),
+                    with_alpha(line_color, 2),
                     LINEAR_GRADIENT_VERTICAL,
                     WRAP_MODE_TILE_FLIP_XY,
                     &mut brush,
@@ -619,10 +620,9 @@ impl Canvas {
             }
         }
 
-        // Glowing live terminal dot on rightmost data point
+        // Crisp solid terminal marker on rightmost data point (no neon halo)
         if let Some(last) = pts.last() {
-            self.fill_circle(last.x, last.y, line_width * 2.1, with_alpha(line_color, 85));
-            self.fill_circle(last.x, last.y, line_width * 1.15, line_color);
+            self.fill_circle(last.x, last.y, (line_width * 1.35).max(2.6), line_color);
         }
     }
 
@@ -675,23 +675,23 @@ impl Canvas {
     // ---------- Crisp anti-aliased vector UI icons ----------
 
     pub fn draw_pulse_logo(&self, x: f32, y: f32, size: f32) {
+        // Matte graphite hardware emblem with single Signal Amber waveform trace
         let bg = RectF::new(x, y, size, size);
-        self.fill_round_gradient_v(bg, size * 0.24, 0xFF10242A, 0xFF0A1118);
-        self.stroke_round_rect(bg, size * 0.24, 0xFF1E4D4A, 1.0);
-        self.stroke_circle(x + size * 0.5, y + size * 0.5, size * 0.30, 0x5510B981, 1.2);
+        self.fill_round_rect(bg, size * 0.22, 0xFF202025);
+        self.stroke_round_rect(bg, size * 0.22, 0xFF34343C, 1.0);
 
         let pts = [
-            PointF { x: x + size * 0.14, y: y + size * 0.53 },
-            PointF { x: x + size * 0.31, y: y + size * 0.53 },
-            PointF { x: x + size * 0.40, y: y + size * 0.27 },
-            PointF { x: x + size * 0.51, y: y + size * 0.74 },
-            PointF { x: x + size * 0.62, y: y + size * 0.39 },
-            PointF { x: x + size * 0.70, y: y + size * 0.53 },
-            PointF { x: x + size * 0.85, y: y + size * 0.53 },
+            PointF { x: x + size * 0.14, y: y + size * 0.54 },
+            PointF { x: x + size * 0.31, y: y + size * 0.54 },
+            PointF { x: x + size * 0.41, y: y + size * 0.26 },
+            PointF { x: x + size * 0.52, y: y + size * 0.74 },
+            PointF { x: x + size * 0.63, y: y + size * 0.40 },
+            PointF { x: x + size * 0.71, y: y + size * 0.54 },
+            PointF { x: x + size * 0.86, y: y + size * 0.54 },
         ];
         unsafe {
             let mut pen = null_mut();
-            if GdipCreatePen1(0xFF10B981, (size * 0.085).max(1.8), UNIT_PIXEL, &mut pen) == 0
+            if GdipCreatePen1(0xFFE59400, (size * 0.088).max(1.8), UNIT_PIXEL, &mut pen) == 0
                 && !pen.is_null()
             {
                 GdipSetPenStartCap(pen, LINE_CAP_ROUND);
@@ -701,7 +701,6 @@ impl Canvas {
                 GdipDeletePen(pen);
             }
         }
-        self.fill_circle(x + size * 0.85, y + size * 0.53, (size * 0.065).max(1.6), 0xFF38BDF8);
     }
 
     pub fn draw_search_icon(&self, cx: f32, cy: f32, size: f32, color: u32) {

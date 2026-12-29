@@ -38,7 +38,7 @@ Per-adapter throughput telemetry (`GetIfTable` — Ethernet, Wi-Fi, Tunnel, Loop
 |---|---|
 | **Socket & Network Engine** | Direct FFI to `GetExtendedTcpTable`, `GetExtendedUdpTable`, and `GetIfTable` across both `AF_INET` and `AF_INET6` with zero subprocess spawning (`netstat`/`PowerShell` never invoked). |
 | **System & Process Telemetry** | Lock-free background sampling thread reading `GetSystemTimes`, `GlobalMemoryStatusEx`, `CreateToolhelp32Snapshot`, `GetProcessTimes`, and `GetProcessMemoryInfo` into fixed-capacity `RingHistory<90>` circular buffers. |
-| **Native Windows 11 UI** | DWM immersive dark chrome & rounded corners (`DWMWA_USE_IMMERSIVE_DARK_MODE`), Per-Monitor V2 HiDPI scaling, double-buffered anti-aliased GDI+ ring gauges and area sparklines, and a multi-resolution `.ico` + manifest generated in `build.rs`. |
+| **Native Windows 11 UI** | Anodized neutral graphite & Signal Amber hardware console design (`#121214` + `#E59400`), asymmetric Overview (4 clean numeric stat tiles above a 68%-wide dual-series throughput oscilloscope + 32% clickable socket breakdown), DWM dark titlebar & rounded corners, Per-Monitor V2 HiDPI scaling, and double-buffered anti-aliased GDI+ rendering. |
 | **Analyst Workflow** | Live search (`Ctrl+F`), Pause/Resume (`Space`), configurable cadence (`0.5s` / `1.0s` / `2.0s`), right-click context actions, privacy-safe `--redact` mode (masks user profile paths, MACs, and public peer IPs), and CSV/JSON snapshot export. |
 
 ## Keyboard Shortcuts
